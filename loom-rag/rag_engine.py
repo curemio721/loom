@@ -91,6 +91,64 @@ def tokenize_for_fts(text: str) -> str:
     return " ".join(tokens)
 
 
+def read_frontmatter(fp: Path) -> dict[str, Any]:
+    """Read only the YAML frontmatter block from a markdown file without loading the full body."""
+    try:
+        with fp.open("r", encoding="utf-8", errors="ignore") as f:
+            first_line = f.readline()
+            if first_line not in ("---\n", "---\r\n"):
+                return {}
+            fm_lines: list[str] = []
+            for line in f:
+                if line in ("---\n", "---\r\n", "---"):
+                    try:
+                        loaded = yaml.safe_load("".join(fm_lines))
+                        return loaded if isinstance(loaded, dict) else {}
+                    except Exception:
+                        return {}
+                fm_lines.append(line)
+    except OSError:
+        return {}
+    return {}
+
+
+def is_clipping_promoted(meta: dict[str, Any]) -> bool:
+    """
+    Determine whether an Obsidian Clippings/ note is promoted into Loom RAG.
+    - Explicit `loom_rag` boolean/string takes precedence (false opts out even if tagged).
+    - Otherwise, `tags` containing `loom`, `loom/*` (nested tag), or `loom-rag` promotes the note.
+    """
+    if "loom_rag" in meta and meta["loom_rag"] is not None:
+        val = meta["loom_rag"]
+        if isinstance(val, bool):
+            return val
+        if isinstance(val, (int, float)):
+            return bool(val)
+        if isinstance(val, str):
+            norm = val.strip().lower()
+            if norm in ("true", "yes", "1", "on"):
+                return True
+            if norm in ("false", "no", "0", "off", ""):
+                return False
+
+    tags_val = meta.get("tags")
+    if not tags_val:
+        return False
+
+    if isinstance(tags_val, list):
+        raw_tags = [str(t) for t in tags_val if t is not None]
+    elif isinstance(tags_val, str):
+        raw_tags = [t for t in re.split(r"[,\s]+", tags_val) if t]
+    else:
+        raw_tags = [str(tags_val)]
+
+    for tag in raw_tags:
+        norm_tag = tag.strip().lstrip("#").lower()
+        if norm_tag in ("loom", "loom-rag") or norm_tag.startswith("loom/"):
+            return True
+    return False
+
+
 def parse_markdown_note(fp: Path, scope_root: Path, rel_prefix: str = "") -> dict[str, Any]:
     raw = fp.read_text(encoding="utf-8", errors="ignore")
     meta: dict[str, Any] = {}
@@ -439,16 +497,19 @@ class ObsidianRAG:
         return arr
 
     def sync(self, force: bool = False, batch_size: int = 32) -> dict[str, Any]:
-        """Incrementally sync Clippings/ into local SQLite index (strictly read-only on Vault)."""
+        """Incrementally sync Loom raw_root/ and promoted Clippings/ into local SQLite index (strictly read-only on Vault)."""
         t0 = time.time()
-        if not self.scope_root.exists():
-            return {"error": f"Scope root does not exist: {self.scope_root}"}
 
-        # 1. Scan current .md files across Clippings/ and Loom raw_root/
+        # 1. Scan current .md files across Loom raw_root/ and promoted Obsidian Clippings/
         current_files: dict[str, tuple[Path, Path, str, int, int]] = {}
-        scan_roots: list[tuple[Path, str]] = [(self.scope_root, "")]
+        scan_roots: list[tuple[Path, str]] = []
+        if self.scope_root.exists():
+            scan_roots.append((self.scope_root, ""))
         if self.raw_root.exists():
             scan_roots.append((self.raw_root, "raw/"))
+
+        if not scan_roots:
+            return {"error": f"Neither scope root ({self.scope_root}) nor raw root ({self.raw_root}) exists"}
 
         for scan_root, prefix in scan_roots:
             for root, dirs, files in os.walk(scan_root):
@@ -459,6 +520,8 @@ class ObsidianRAG:
                     if prefix == "raw/" and f == "CATALOG.md":
                         continue
                     fp = Path(root) / f
+                    if prefix == "" and not is_clipping_promoted(read_frontmatter(fp)):
+                        continue
                     st = fp.stat()
                     rel = prefix + fp.relative_to(scan_root).as_posix()
                     current_files[rel] = (fp, scan_root, prefix, st.st_mtime_ns, st.st_size)

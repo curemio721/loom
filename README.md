@@ -18,3 +18,17 @@
 - `scripts/echo_x_to_obsidian.py` & `scripts/migrate_all_echo_x.py`：将 Echo 本地 X 存量归档一次性迁移至 Obsidian。
 
 > 注：X 登录 Cookie 与永久去重记录存放在本机私有目录 `~/.config/x-to-obsidian/`，不包含在本仓库中。
+
+## Loom RAG 精选知识底座（`loom-rag/`）
+
+- **默认准入规则**：
+  - `iCloud Drive/Loom/raw/` 下的解析资料（PDF、课程字幕等，除 `CATALOG.md` 与 `youtube_raw/`）**默认全部纳入索引**。
+  - Obsidian `Clippings/`（含 X Likes、小红书、网页摘录等外围阅读室笔记）**默认跳过，不进入索引**；历史已索引的未打标 `Clippings/` 会在下次 `sync` 时自动清理移出 `index.db`。
+- **手动晋升精华笔记到 Loom RAG**：
+  在 Obsidian `Clippings/` 笔记的 YAML frontmatter 中添加以下任一标记即可纳入索引（严格只读，不修改笔记正文）：
+  - `loom_rag: true`（推荐；设为 `loom_rag: false` 可显式排除，优先级高于 `tags`）
+  - 或在 `tags` 中加入 `loom`、`loom-rag` 或嵌套标签 `loom/*`（如 `loom/rag`）
+- **单元测试**：
+  ```bash
+  /Users/shen/Projects/loom/loom-rag/.venv/bin/python -m unittest discover -s loom-rag/tests -v
+  ```
