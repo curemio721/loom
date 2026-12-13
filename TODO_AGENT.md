@@ -11,6 +11,7 @@
 
 ## 已完成
 
+- [x] 使用 `gemini-decision-1` 补齐 `Clippings/X/` 全部 48 篇整数评分笔记的两位小数评分（全库 2,134 篇 100% 统一为两位小数 `1.27~8.98`）
 - [x] 重构 `Loom/raw/` 分类目录与统一命名规范（拆分 `stanford-cs336/`、`stanford-cme295/`、`llm-foundations/`、`papers/`、`talks/`、`deep-learning/`），迁移存量文件并实现 `loom_urls.txt` 入库后自动移除已入库链接
 - [x] Loom RAG 与 Obsidian `Clippings/` 解耦，重建纯净 `index.db`（仅保留 `Loom/raw/` 与手动晋升笔记）
 - [x] 新增 `loom_decision_tagger.py --x-classify-only`（仅调用 Decision 1 分类打分，零 Flash API）
