@@ -22,11 +22,13 @@ import argparse
 import datetime
 import html as html_lib
 import json
+import os
 import re
 import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -83,13 +85,146 @@ def save_manifest(raw_root: Path, m: dict[str, Any]) -> None:
 
 def slugify(name: str, max_len: int = 60) -> str:
     s = re.sub(r"[^a-zA-Z0-9\u4e00-\u9fff]+", "-", name).strip("-").lower()
-    return s[:max_len] or "doc"
+    if len(s) <= max_len:
+        return s or "doc"
+    cut = s.rfind("-", 0, max_len + 1)
+    if cut >= max(12, max_len // 3):
+        return s[:cut].rstrip("-") or "doc"
+    return s[:max_len].rstrip("-") or "doc"
 
 
 def clean_topic_slug(name: str) -> str:
     s = re.sub(r"[^a-z0-9-]+", "-", name.strip().lower()).strip("-")
     s = re.sub(r"-{2,}", "-", s)
     return s[:36] or "general"
+
+
+COURSE_TOPIC_ALIASES: dict[str, str] = {
+    "cs336": "stanford-cs336",
+    "stanford-cs336": "stanford-cs336",
+    "cs336-llm": "stanford-cs336",
+    "cme295": "stanford-cme295",
+    "stanford-cme295": "stanford-cme295",
+}
+
+
+def is_bare_arxiv_id(stem: str) -> bool:
+    return bool(re.match(r"^\d{4}\.\d{4,5}(?:v\d+)?$", stem.strip(), re.I))
+
+
+def extract_lecture_number(title: str) -> int | None:
+    m = re.search(r"\b(?:lecture|lec)\s*[-:#.]?\s*0*(\d{1,3})\b", title, re.I)
+    if m:
+        return int(m.group(1))
+    m_zh = re.search(r"第\s*0*(\d{1,3})\s*[讲课节集]", title)
+    if m_zh:
+        return int(m_zh.group(1))
+    return None
+
+
+def build_video_filename(source_tag: str, title: str, vid: str) -> str:
+    lec_num = extract_lecture_number(title)
+    lec_prefix = f"lec{lec_num:02d}-" if lec_num is not None else ""
+
+    cleaned = title
+    if lec_num is not None:
+        if "|" in cleaned:
+            parts = [p.strip() for p in cleaned.split("|") if p.strip()]
+            lec_idx = next(
+                (i for i, p in enumerate(parts) if extract_lecture_number(p) is not None),
+                None,
+            )
+            if lec_idx is not None:
+                after = re.sub(
+                    r"^\s*(?:lecture|lec)\s*[-:#.]?\s*0*\d+\s*[-:|.]?\s*",
+                    "",
+                    parts[lec_idx],
+                    flags=re.I,
+                ).strip()
+                tail = [after] if after else []
+                tail.extend(parts[lec_idx + 1 :])
+                if tail:
+                    cleaned = " ".join(tail)
+        cleaned = re.sub(r"\b(?:lecture|lec)\s*[-:#.]?\s*0*\d+\b", " ", cleaned, flags=re.I)
+        cleaned = re.sub(r"第\s*0*\d+\s*[讲课节集]", " ", cleaned)
+
+    concise_slug = slugify(cleaned, max_len=52)
+    safe_vid = re.sub(r"[^a-zA-Z0-9_-]+", "", vid)[:20]
+    return f"{source_tag}-{lec_prefix}{concise_slug}-{safe_vid}.md"
+
+
+def extract_pdf_short_title(meta_title: str, page_texts: list[tuple[int, str]]) -> str | None:
+    clean_meta = meta_title.strip()
+    if (
+        clean_meta
+        and not is_bare_arxiv_id(clean_meta)
+        and not re.match(r"^(?:arxiv:|microsoft\s+word\b|untitled\b)", clean_meta, re.I)
+        and len(clean_meta) >= 6
+    ):
+        return slugify(clean_meta, max_len=48)
+    if not page_texts:
+        return None
+    lines = [ln.strip() for ln in page_texts[0][1].splitlines() if ln.strip()]
+    title_parts: list[str] = []
+    affil_re = re.compile(
+        r"^\d+\s*(?:Department|University|Institute|Center|Centre|School|Lab|Laboratory|Faculty|College)\b",
+        re.I,
+    )
+    for ln in lines[:10]:
+        low = ln.lower()
+        if low.startswith(("arxiv:", "a preprint", "preprint", "abstract")):
+            if title_parts:
+                break
+            continue
+        if "@" in ln or affil_re.match(ln):
+            if title_parts:
+                break
+            continue
+        title_parts.append(ln)
+        if len(" ".join(title_parts)) >= 72:
+            break
+    if not title_parts:
+        return None
+    return slugify(" ".join(title_parts), max_len=48)
+
+
+CS336_RE = re.compile(r"(?<![a-z0-9])(?:stanford[\s_-]+)?cs[\s_-]*336(?![a-z0-9])", re.I)
+CME295_RE = re.compile(r"(?<![a-z0-9])(?:stanford[\s_-]+)?cme[\s_-]*295(?![a-z0-9])", re.I)
+
+
+def infer_topic_rule(
+    title: str,
+    excerpt: str = "",
+    existing_topics: list[str] | None = None,
+    hint: str | None = None,
+) -> str | None:
+    # 1. Explicit title-level rules first (never let leaked hints or body mentions override)
+    if is_bare_arxiv_id(title):
+        return "papers"
+    title_cs336 = bool(CS336_RE.search(title))
+    title_cme295 = bool(CME295_RE.search(title))
+    if title_cs336 and not title_cme295:
+        return "stanford-cs336"
+    if title_cme295 and not title_cs336:
+        return "stanford-cme295"
+
+    # 2. Explicit user group hint (from loom_urls.txt)
+    if hint:
+        hint_slug = clean_topic_slug(hint)
+        if hint_slug in COURSE_TOPIC_ALIASES:
+            return COURSE_TOPIC_ALIASES[hint_slug]
+        if existing_topics and hint_slug in existing_topics:
+            return hint_slug
+
+    # 3. Excerpt fallback (only if uniquely matching one course)
+    excerpt_head = excerpt[:600]
+    ex_cs336 = bool(CS336_RE.search(excerpt_head))
+    ex_cme295 = bool(CME295_RE.search(excerpt_head))
+    if ex_cs336 and not ex_cme295:
+        return "stanford-cs336"
+    if ex_cme295 and not ex_cs336:
+        return "stanford-cme295"
+    return None
 
 
 def list_existing_topics(raw_root: Path) -> list[str]:
@@ -102,12 +237,22 @@ def list_existing_topics(raw_root: Path) -> list[str]:
     return topics
 
 
-def classify_topic(title: str, excerpt: str, existing_topics: list[str], cfg: dict[str, Any]) -> str:
-    """Use Gemini Flash Lite to pick an existing topic folder or create a clean lowercase slug."""
+def classify_topic(
+    title: str,
+    excerpt: str,
+    existing_topics: list[str],
+    cfg: dict[str, Any],
+    hint: str | None = None,
+) -> str:
+    """Classify item into a course-specific or domain folder without cross-course pollution."""
+    rule_topic = infer_topic_rule(title, excerpt, existing_topics, hint=hint)
+    if rule_topic:
+        return rule_topic
+
     api_key = str(cfg.get("gemini_api_key") or "").strip()
     model = str(cfg.get("classifier_model") or DEFAULT_CLASSIFIER_MODEL).strip()
     if not api_key:
-        return existing_topics[0] if existing_topics else "general"
+        return "inbox"
 
     prompt = (
         "You are organizing a personal technical study library (Loom) into concise English lowercase topic folders.\n"
@@ -115,9 +260,11 @@ def classify_topic(title: str, excerpt: str, existing_topics: list[str], cfg: di
         f"New item title: {title}\n"
         f"Excerpt:\n{excerpt[:1800]}\n\n"
         "Rules:\n"
-        "1. Prefer reusing an existing folder if this item clearly belongs to that domain or course.\n"
-        "2. Otherwise invent a short, clean kebab-case English folder slug (2-3 words max, e.g., rl-alignment, gpu-systems, diffusion-models, math-foundations, agents-engineering, finance-quant).\n"
-        "3. Reply with ONLY the folder slug, nothing else."
+        "1. NEVER put a different university course into another course's folder (e.g., never put CME295 or CS224N inside stanford-cs336). Each distinct course gets its own `<school>-<course>` folder.\n"
+        "2. NEVER put standalone papers, general study guides/cheatsheets, or one-off conference talks into a specific course folder.\n"
+        "3. Use `papers` for standalone arXiv/research papers, `talks` for standalone conference talks/interviews, `llm-foundations` for general Transformer/LLM guides/cheatsheets, and `deep-learning` for general DL textbooks.\n"
+        "4. Reuse an existing folder ONLY if it truly matches the same course or exact domain; otherwise invent a short kebab-case English slug (2-3 words max).\n"
+        "5. Reply with ONLY the folder slug, nothing else."
     )
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
     payload = {
@@ -134,7 +281,8 @@ def classify_topic(title: str, excerpt: str, existing_topics: list[str], cfg: di
         with urllib.request.urlopen(req, timeout=20) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         raw_slug = data["candidates"][0]["content"]["parts"][0]["text"].strip().splitlines()[0]
-        return clean_topic_slug(raw_slug)
+        slug = clean_topic_slug(raw_slug)
+        return COURSE_TOPIC_ALIASES.get(slug, slug)
     except Exception as e:
         print(f"  [WARN] Auto-classify fallback to 'inbox' ({e})")
         return "inbox"
@@ -188,6 +336,7 @@ def convert_new_pdfs(
                 if i <= 6 and sum(len(s) for s in sample_parts) < 2000:
                     sample_parts.append(txt[:600])
         num_pages = len(doc)
+        pdf_meta_title = str((doc.metadata or {}).get("title") or "").strip()
         doc.close()
 
         # If PDF was dropped directly at Loom/raw/ root -> classify & move into topic subfolder BEFORE indexing!
@@ -200,20 +349,39 @@ def convert_new_pdfs(
             )
             target_dir = raw_root / topic
             target_dir.mkdir(parents=True, exist_ok=True)
-            target_pdf = target_dir / pdf.name
-            if target_pdf != pdf:
-                shutil.move(str(pdf), str(target_pdf))
-                print(f"  [CLASSIFY] {pdf.name} -> {topic}/")
-                # Remove old root key if existed
-                manifest["pdfs"].pop(rel, None)
-                pdf = target_pdf
-                rel = pdf.relative_to(raw_root).as_posix()
-                st = pdf.stat()
         else:
             topic = pdf.parent.name
             target_dir = pdf.parent
 
-        out_md = target_dir / f"pdf-{slugify(pdf.stem)}.md"
+        old_md_rel = prev.get("md_rel") if prev else None
+        old_default_md = pdf.parent / f"pdf-{slugify(pdf.stem, max_len=80)}.md"
+
+        target_name = pdf.name
+        if is_bare_arxiv_id(pdf.stem):
+            short_title = extract_pdf_short_title(pdf_meta_title, page_texts)
+            if short_title:
+                target_name = f"{pdf.stem}-{short_title}.pdf"
+
+        target_pdf = target_dir / target_name
+        if target_pdf != pdf:
+            if target_pdf.exists() and target_pdf.resolve() != pdf.resolve():
+                print(f"  [WARN] Target PDF already exists, keeping original path: {target_pdf}")
+            else:
+                shutil.move(str(pdf), str(target_pdf))
+                if pdf.parent == raw_root:
+                    print(f"  [CLASSIFY] {pdf.name} -> {topic}/{target_pdf.name}")
+                else:
+                    print(f"  [RENAME] {pdf.name} -> {topic}/{target_pdf.name}")
+                manifest["pdfs"].pop(rel, None)
+                pdf = target_pdf
+                rel = pdf.relative_to(raw_root).as_posix()
+                st = pdf.stat()
+
+        out_md = target_dir / f"pdf-{slugify(pdf.stem, max_len=80)}.md"
+        for stale_candidate in (raw_root / old_md_rel if old_md_rel else None, old_default_md):
+            if stale_candidate is not None and stale_candidate != out_md and stale_candidate.exists():
+                stale_candidate.unlink()
+                print(f"  [CLEANUP] Removed stale PDF note: {stale_candidate.relative_to(raw_root).as_posix()}")
         today = datetime.date.today().isoformat()
         lines = [
             "---",
@@ -329,7 +497,12 @@ def extract_known_video_id(url: str) -> str | None:
     elif "bilibili.com" in host:
         m = re.search(r"/(BV[0-9A-Za-z]+)", parsed.path)
         if m:
-            return m.group(1)
+            bvid = m.group(1)
+            qs = urllib.parse.parse_qs(parsed.query)
+            p_vals = qs.get("p") or []
+            if p_vals and p_vals[0].isdigit() and int(p_vals[0]) > 1:
+                return f"{bvid}_p{int(p_vals[0])}"
+            return bvid
     return None
 
 
@@ -341,9 +514,10 @@ def load_urls_file(raw_root: Path) -> list[tuple[str, str | None]]:
     entries: list[tuple[str, str | None]] = []
     seen: set[str] = set()
     current_hint: str | None = None
-    for raw_line in url_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+    for raw_line in url_file.read_text(encoding="utf-8-sig", errors="ignore").splitlines():
         line = raw_line.strip()
         if not line:
+            current_hint = None
             continue
         if line.startswith("#"):
             hint_txt = line.lstrip("#").strip()
@@ -351,14 +525,131 @@ def load_urls_file(raw_root: Path) -> list[tuple[str, str | None]]:
                 current_hint = hint_txt
             continue
         if re.match(r"^https?://", line, re.I):
-            if line not in seen:
-                seen.add(line)
-                entries.append((line, current_hint))
+            clean_url = re.sub(r"\s+#.*$", "", line).strip()
+            if clean_url not in seen:
+                seen.add(clean_url)
+                entries.append((clean_url, current_hint))
         else:
             # Non-URL heading line (e.g., "cs336", "cme295") -> use as soft topic hint
             if len(line) <= 60:
                 current_hint = line
     return entries
+
+
+def collect_resolved_urls(
+    url_entries: list[tuple[str, str | None]],
+    raw_root: Path,
+    manifest: dict[str, Any],
+    playlist_success_urls: set[str] | None = None,
+    failed_urls: set[str] | None = None,
+) -> set[str]:
+    """Return URLs from `url_entries` that are confirmed ingested on disk and did not fail in this run."""
+    resolved: set[str] = set()
+    pl_ok = playlist_success_urls or set()
+    failed = failed_urls or set()
+    for url, _ in url_entries:
+        norm_url = url.split("#")[0]
+        if url in failed or norm_url in failed:
+            continue
+        if is_video_url(url):
+            known_vid = extract_known_video_id(url)
+            if known_vid and known_vid in manifest.get("videos", {}):
+                md_rel = manifest["videos"][known_vid].get("md_rel", "")
+                if md_rel and (raw_root / md_rel).exists():
+                    resolved.add(url)
+            elif "/playlist?" in url.lower() and url in pl_ok:
+                resolved.add(url)
+        else:
+            if norm_url in manifest.get("webpages", {}):
+                md_rel = manifest["webpages"][norm_url].get("md_rel", "")
+                if md_rel and (raw_root / md_rel).exists():
+                    resolved.add(url)
+    return resolved
+
+
+def cleanup_urls_file(raw_root: Path, resolved_urls: set[str]) -> dict[str, Any]:
+    """Atomically remove resolved URLs from loom_urls.txt, keeping `#` comments and failed/pending URLs."""
+    url_file = raw_root / "loom_urls.txt"
+    if not url_file.exists():
+        return {"removed": 0, "kept": []}
+
+    raw_text = url_file.read_text(encoding="utf-8-sig", errors="ignore")
+    raw_lines = raw_text.splitlines()
+    out_lines: list[str] = []
+    pending_hint_block: list[str] = []
+    removed = 0
+    kept_urls: list[str] = []
+
+    def _flush_pending_comments() -> None:
+        for ln in pending_hint_block:
+            if ln.strip().startswith("#"):
+                out_lines.append(ln)
+        pending_hint_block.clear()
+
+    for raw_line in raw_lines:
+        stripped = raw_line.strip()
+        if not stripped:
+            if pending_hint_block:
+                pending_hint_block.append(raw_line)
+            elif out_lines and out_lines[-1] != "":
+                out_lines.append("")
+            continue
+        if stripped.startswith("#"):
+            if pending_hint_block:
+                pending_hint_block.append(raw_line)
+            else:
+                out_lines.append(raw_line)
+            continue
+        if re.match(r"^https?://", stripped, re.I):
+            clean_url = re.sub(r"\s+#.*$", "", stripped).strip()
+            if clean_url in resolved_urls or stripped in resolved_urls:
+                removed += 1
+            else:
+                if pending_hint_block:
+                    out_lines.extend(pending_hint_block)
+                    pending_hint_block.clear()
+                out_lines.append(raw_line)
+                kept_urls.append(clean_url)
+            continue
+        if len(stripped) <= 60:
+            _flush_pending_comments()
+            pending_hint_block = [raw_line]
+        else:
+            if pending_hint_block:
+                out_lines.extend(pending_hint_block)
+                pending_hint_block.clear()
+            out_lines.append(raw_line)
+
+    _flush_pending_comments()
+    while out_lines and out_lines[-1] == "":
+        out_lines.pop()
+
+    new_content = ("\n".join(out_lines) + "\n") if out_lines else ""
+    if removed == 0 and new_content == raw_text:
+        return {"removed": 0, "kept": kept_urls}
+
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            dir=url_file.parent,
+            prefix=".loom_urls.",
+            suffix=".tmp",
+            delete=False,
+            encoding="utf-8",
+        ) as tf:
+            tmp_path = Path(tf.name)
+            tf.write(new_content)
+            tf.flush()
+            os.fsync(tf.fileno())
+        shutil.copymode(url_file, tmp_path)
+        os.replace(tmp_path, url_file)
+    except Exception:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+    return {"removed": removed, "kept": kept_urls}
 
 
 class _SimpleHTMLToMarkdown(HTMLParser):
@@ -442,6 +733,7 @@ def ingest_webpages(
     manifest: dict[str, Any],
     cfg: dict[str, Any],
     explicit_topic: str | None = None,
+    failed_urls: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     if not url_entries:
         return []
@@ -465,6 +757,8 @@ def ingest_webpages(
                 html_text = raw_bytes.decode(charset, errors="ignore")
         except Exception as e:
             print(f"  [WARN] Failed to fetch webpage {url}: {e}")
+            if failed_urls is not None:
+                failed_urls.add(url)
             continue
 
         parser = _SimpleHTMLToMarkdown()
@@ -472,6 +766,8 @@ def ingest_webpages(
         title, body_md = parser.get_result()
         if not body_md:
             print(f"  [WARN] Empty content extracted from {url}")
+            if failed_urls is not None:
+                failed_urls.add(url)
             continue
         if not title:
             title = urllib.parse.urlparse(url).netloc
@@ -481,7 +777,7 @@ def ingest_webpages(
         topic = (
             clean_topic_slug(explicit_topic)
             if explicit_topic
-            else classify_topic(title, excerpt, existing_topics, cfg)
+            else classify_topic(title, excerpt, existing_topics, cfg, hint=hint)
         )
         out_dir = raw_root / topic
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -671,6 +967,7 @@ def ingest_videos(
     cfg: dict[str, Any],
     explicit_topic: str | None = None,
     force_transcribe: bool = False,
+    failed_urls: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     if not url_entries:
         return [], []
@@ -683,6 +980,7 @@ def ingest_videos(
     no_subs = []
     today = datetime.date.today().isoformat()
     hint_by_vid: dict[str, str] = {}
+    url_by_vid: dict[str, str] = {}
 
     for url, hint in url_entries:
         known_vid = extract_known_video_id(url)
@@ -690,8 +988,10 @@ def ingest_videos(
             prev_md = raw_root / manifest["videos"][known_vid].get("md_rel", "")
             if prev_md.exists():
                 continue
-        if known_vid and hint:
-            hint_by_vid[known_vid] = hint
+        if known_vid:
+            url_by_vid[known_vid] = url
+            if hint:
+                hint_by_vid[known_vid] = hint
 
         print(f"  [VIDEO] Fetching subtitles & metadata: {url}")
         sub_langs = "zh-CN,zh-Hans,ai-zh,en" if ("bilibili" in url.lower() or "b23.tv" in url.lower()) else "en-orig,en,zh-Hans"
@@ -722,17 +1022,27 @@ def ingest_videos(
             err_lines = [ln for ln in (res.stderr or "").splitlines() if "ERROR:" in ln]
             if err_lines:
                 print(f"  [WARN] yt-dlp error: {err_lines[-1][:180]}")
+            if failed_urls is not None:
+                if known_vid and not list(tmp_root.glob(f"{known_vid}*.info.json")):
+                    failed_urls.add(url)
+                elif "/playlist?" in url.lower():
+                    failed_urls.add(url)
         time.sleep(2)
 
     for info_fp in sorted(tmp_root.glob("*.info.json")):
         info = json.loads(info_fp.read_text(encoding="utf-8", errors="ignore"))
-        vid = str(info.get("id") or info_fp.name.replace(".info.json", ""))
+        raw_vid = str(info.get("id") or info_fp.name.replace(".info.json", ""))
+        webpage = str(info.get("webpage_url") or "")
+        vid = raw_vid
+        if "bilibili.com" in webpage.lower():
+            bili_vid = extract_known_video_id(webpage)
+            if bili_vid:
+                vid = bili_vid
         if not force_transcribe and vid in manifest["videos"]:
             continue
 
         title = str(info.get("title") or vid)
         desc = str(info.get("description") or "")
-        webpage = str(info.get("webpage_url") or "")
         extractor = str(info.get("extractor_key") or info.get("extractor") or "")
         source_tag = detect_video_source(webpage, extractor)
         uploader = str(info.get("uploader") or info.get("channel") or "")
@@ -742,7 +1052,9 @@ def ingest_videos(
             upload_date = f"{upload_date[:4]}-{upload_date[4:6]}-{upload_date[6:]}"
 
         # Pick best subtitle file unless force_transcribe is requested
-        sub_files = [] if force_transcribe else (list(tmp_root.glob(f"{vid}.*.vtt")) + list(tmp_root.glob(f"{vid}.*.srt")))
+        sub_files = [] if force_transcribe else (
+            list(tmp_root.glob(f"{raw_vid}.*.vtt")) + list(tmp_root.glob(f"{raw_vid}.*.srt"))
+        )
         sections: list[tuple[str, int, str]] = []
         transcribe_text: str | None = None
         transcript_engine = "platform-sub"
@@ -777,6 +1089,11 @@ def ingest_videos(
         if not sections and not transcribe_text:
             print(f"  [NO-SUB] {title} ({source_tag}, {dur // 60}m) — 无可用字幕且音频转写失败")
             no_subs.append({"id": vid, "title": title, "source": source_tag, "url": webpage, "duration_min": dur // 60})
+            if failed_urls is not None:
+                if vid in url_by_vid:
+                    failed_urls.add(url_by_vid[vid])
+                if webpage:
+                    failed_urls.add(webpage)
             continue
 
         # Classify BEFORE writing into final topic subfolder
@@ -788,16 +1105,13 @@ def ingest_videos(
         topic = (
             clean_topic_slug(explicit_topic)
             if explicit_topic
-            else classify_topic(title, sample, existing_topics, cfg)
+            else classify_topic(title, sample, existing_topics, cfg, hint=vid_hint)
         )
         out_dir = raw_root / topic
         out_dir.mkdir(parents=True, exist_ok=True)
         print(f"  [CLASSIFY] {title[:60]} -> {topic}/")
 
-        lec_m = re.search(r"\b(?:lecture|lec)\s*0*(\d+)\b", title, re.I)
-        lec_prefix = f"lec{int(lec_m.group(1)):02d}-" if lec_m else ""
-        safe_vid = re.sub(r"[^a-zA-Z0-9_-]+", "", vid)[:20]
-        out_md = out_dir / f"{source_tag}-{lec_prefix}{slugify(title, max_len=64)}-{safe_vid}.md"
+        out_md = out_dir / build_video_filename(source_tag, title, vid)
         lines = [
             "---",
             f'title: "{title.replace(chr(34), chr(39))}"',
@@ -1025,14 +1339,34 @@ def main() -> None:
     video_entries = [(u, h) for u, h in all_url_entries if is_video_url(u)]
     web_entries = [(u, h) for u, h in all_url_entries if not is_video_url(u)]
 
+    failed_urls: set[str] = set()
     videos, no_subs = ingest_videos(
-        video_entries, raw_root, manifest, cfg, explicit_topic=args.topic, force_transcribe=args.transcribe
+        video_entries,
+        raw_root,
+        manifest,
+        cfg,
+        explicit_topic=args.topic,
+        force_transcribe=args.transcribe,
+        failed_urls=failed_urls,
     )
-    webpages = ingest_webpages(web_entries, raw_root, manifest, cfg, explicit_topic=args.topic)
+    webpages = ingest_webpages(
+        web_entries, raw_root, manifest, cfg, explicit_topic=args.topic, failed_urls=failed_urls
+    )
     if not videos and not no_subs and not webpages:
         print("  (no new video transcripts or webpages)")
 
     save_manifest(raw_root, manifest)
+
+    urls_cleanup = None
+    if file_url_entries:
+        resolved_urls = collect_resolved_urls(file_url_entries, raw_root, manifest, failed_urls=failed_urls)
+        urls_cleanup = cleanup_urls_file(raw_root, resolved_urls)
+        print(
+            f"  [URLS] Cleaned loom_urls.txt: removed {urls_cleanup['removed']} resolved URL(s), "
+            f"kept {len(urls_cleanup['kept'])} failed/pending URL(s)"
+        )
+        for kept_u in urls_cleanup["kept"]:
+            print(f"  [URLS] Kept failed/pending URL (not removed): {kept_u}")
 
     sync_res = None
     if not args.no_index:
@@ -1058,7 +1392,7 @@ def main() -> None:
     print(
         "\nSUMMARY_JSON:"
         + json.dumps(
-            {"pdfs": pdfs, "videos": videos, "webpages": webpages, "no_subs": no_subs, "rag": sync_res, "catalog": cat},
+            {"pdfs": pdfs, "videos": videos, "webpages": webpages, "no_subs": no_subs, "urls_cleanup": urls_cleanup, "rag": sync_res, "catalog": cat},
             ensure_ascii=False,
         )
     )
