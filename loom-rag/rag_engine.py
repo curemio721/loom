@@ -112,24 +112,36 @@ def read_frontmatter(fp: Path) -> dict[str, Any]:
     return {}
 
 
+def _parse_bool_flag(val: Any) -> bool | None:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        norm = val.strip().lower()
+        if norm in ("true", "yes", "1", "on"):
+            return True
+        if norm in ("false", "no", "0", "off", ""):
+            return False
+    return None
+
+
 def is_clipping_promoted(meta: dict[str, Any]) -> bool:
     """
     Determine whether an Obsidian Clippings/ note is promoted into Loom RAG.
-    - Explicit `loom_rag` boolean/string takes precedence (false opts out even if tagged).
+    - Primary switch: `star: true` promotes the note.
+    - Backward-compatible explicit flags: `loom_rag`, `loom`, `in_loom` (`loom_rag: false` opts out even if tagged).
     - Otherwise, `tags` containing `loom`, `loom/*` (nested tag), or `loom-rag` promotes the note.
     """
-    if "loom_rag" in meta and meta["loom_rag"] is not None:
-        val = meta["loom_rag"]
-        if isinstance(val, bool):
-            return val
-        if isinstance(val, (int, float)):
-            return bool(val)
-        if isinstance(val, str):
-            norm = val.strip().lower()
-            if norm in ("true", "yes", "1", "on"):
-                return True
-            if norm in ("false", "no", "0", "off", ""):
-                return False
+    if "star" in meta and meta["star"] is not None:
+        if _parse_bool_flag(meta["star"]) is True:
+            return True
+
+    for key in ("loom_rag", "loom", "in_loom"):
+        if key in meta and meta[key] is not None:
+            parsed = _parse_bool_flag(meta[key])
+            if parsed is not None:
+                return parsed
 
     tags_val = meta.get("tags")
     if not tags_val:
@@ -176,7 +188,12 @@ def parse_markdown_note(fp: Path, scope_root: Path, rel_prefix: str = "") -> dic
     published = str(meta.get("published") or "")[:10]
     category = str(meta.get("category") or "").strip()
     summary = str(meta.get("summary") or "").strip()
-    status = str(meta.get("status") or "unread").strip()
+    if "status" in meta and meta["status"] is not None:
+        status = str(meta["status"]).strip()
+    elif "read" in meta and meta["read"] is not None:
+        status = "read" if _parse_bool_flag(meta["read"]) else "unread"
+    else:
+        status = "unread"
     cover = str(meta.get("cover") or "").strip()
 
     raw_prio = meta.get("priority", 0)

@@ -168,7 +168,6 @@ def write_article(tweet: dict, ai: dict) -> dict | None:
     author = tweet["author"]
     page_url = tweet["url"]
     category = ai.get("category", "长文归档")
-    summary = ai.get("summary", "")
     priority = ai.get("priority", 7)
 
     cover_rel = None
@@ -188,9 +187,9 @@ def write_article(tweet: dict, ai: dict) -> dict | None:
         f"published: {published}",
         f"saved: {saved}",
         f"category: {yaml_quote(category)}",
-        f"summary: {yaml_quote(summary)}",
         f"priority: {priority}",
-        "status: unread",
+        "read: false",
+        "star: false",
         "has_video: false",
     ]
     if cover_line:
@@ -198,14 +197,7 @@ def write_article(tweet: dict, ai: dict) -> dict | None:
     fm_lines.extend(["cssclasses:", "  - x-clipping", "tags:", "  - clippings/x-article", "---"])
     frontmatter = "\n".join(fm_lines)
 
-    if summary:
-        header = (
-            f"# {title}\n\n"
-            f"> **作者**：{author} · **发布**：{published} · [查看原帖]({page_url})<br>"
-            f"**AI 摘要**：{summary}\n"
-        )
-    else:
-        header = f"# {title}\n\n> **作者**：{author} · **发布**：{published} · [查看原帖]({page_url})\n"
+    header = f"# {title}\n\n> **作者**：{author} · **发布**：{published} · [查看原帖]({page_url})\n"
 
     parts = []
     if tweet.get("text"):
@@ -242,7 +234,6 @@ def write_tweet(tweet: dict, ai: dict) -> tuple[Path, list[str]]:
 
     title = ai.get("title") or (linked_art["title"] if linked_art else sanitize_filename(tweet["text"], 32))
     category = ai.get("category", "待分类")
-    summary = ai.get("summary", "")
     priority = ai.get("priority", 5)
 
     has_video = bool(tweet.get("videos") or (tweet.get("quote") and tweet["quote"].get("videos")))
@@ -331,9 +322,9 @@ def write_tweet(tweet: dict, ai: dict) -> tuple[Path, list[str]]:
         f"published: {published}",
         f"saved: {saved}",
         f"category: {yaml_quote(category)}",
-        f"summary: {yaml_quote(summary)}",
         f"priority: {priority}",
-        "status: unread",
+        "read: false",
+        "star: false",
         f"has_video: {'true' if has_video else 'false'}",
     ]
     if cover_val:
@@ -341,14 +332,7 @@ def write_tweet(tweet: dict, ai: dict) -> tuple[Path, list[str]]:
     fm_lines.extend(["cssclasses:", "  - x-clipping", "tags:", "  - clippings/x", "---"])
     frontmatter = "\n".join(fm_lines)
 
-    if summary:
-        header = (
-            f"# {title}\n\n"
-            f"> **作者**：{author} · **发布**：{published} · [查看原帖]({page_url})<br>"
-            f"**AI 摘要**：{summary}\n"
-        )
-    else:
-        header = f"# {title}\n\n> **作者**：{author} · **发布**：{published} · [查看原帖]({page_url})\n"
+    header = f"# {title}\n\n> **作者**：{author} · **发布**：{published} · [查看原帖]({page_url})\n"
 
     OUT_NOTES_DIR.mkdir(parents=True, exist_ok=True)
     base_stem = f"{published or saved} - {sanitize_filename(title, 48)}"

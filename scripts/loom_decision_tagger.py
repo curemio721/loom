@@ -14,8 +14,9 @@ Then applies a cost-effective Funnel Summarizer:
   - Translates non-Chinese X posts fluently when `needs_translation=true`.
 
 Modes:
-  --x-pending   Tag `~/.config/x-to-obsidian/pending_for_ai.json` -> `pending_ai_meta.json`
-  --clippings   Tag untagged notes in `Clippings/Web/` and `Clippings/Others/` (Obsidian Web Clipper)
+  --x-pending        Tag `~/.config/x-to-obsidian/pending_for_ai.json` -> `pending_ai_meta.json`
+  --x-classify-only  Classify & score `pending_for_ai.json` with Decision 1 ONLY (no summary/title LLM calls)
+  --clippings        Tag untagged notes in `Clippings/Web/` and `Clippings/Others/` (Obsidian Web Clipper)
 """
 from __future__ import annotations
 
@@ -247,6 +248,66 @@ def run_x_pending(api_key: str, workers: int = 5) -> dict[str, Any]:
     return {"processed": len(results), **totals}
 
 
+def run_x_classify_only(api_key: str, workers: int = 8) -> dict[str, Any]:
+    """Classify & score pending X tweets using ONLY gemini-decision-1 (zero Flash/Pro summary calls)."""
+    if not X_PENDING_IN.exists():
+        print("  (no pending_for_ai.json found)")
+        return {"processed": 0}
+    items = json.loads(X_PENDING_IN.read_text(encoding="utf-8"))
+    if not items:
+        print("  (pending_for_ai.json is empty)")
+        return {"processed": 0}
+
+    existing_meta: dict[str, Any] = {}
+    if X_PENDING_OUT.exists():
+        try:
+            loaded = json.loads(X_PENDING_OUT.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing_meta = loaded
+        except Exception:
+            existing_meta = {}
+
+    results: dict[str, Any] = dict(existing_meta)
+    totals = {"d_in": 0, "high_prio": 0}
+
+    def handle(it: dict[str, Any]) -> tuple[str, dict[str, Any], int]:
+        tid = str(it["id"])
+        ex_title = str(it.get("article_title") or it.get("title") or "").strip()
+        ctx = f"Author: {it.get('author', '')}\nTitle: {ex_title}\nText:\n{it.get('text', '')}"
+        cat, prio, _, d_tok = classify_and_score_decision1(ctx, api_key)
+
+        prev = existing_meta.get(tid) if isinstance(existing_meta.get(tid), dict) else {}
+        out: dict[str, Any] = {}
+        if prev.get("title"):
+            out["title"] = str(prev["title"]).strip()
+        elif ex_title:
+            out["title"] = ex_title
+        if prev.get("translation"):
+            out["translation"] = str(prev["translation"]).strip()
+        elif it.get("translation"):
+            out["translation"] = str(it["translation"]).strip()
+        out["category"] = cat
+        out["priority"] = prio
+        return tid, out, d_tok
+
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        futs = [ex.submit(handle, it) for it in items]
+        for fut in as_completed(futs):
+            tid, out, d_tok = fut.result()
+            results[tid] = out
+            totals["d_in"] += d_tok
+            if out["priority"] >= 8:
+                totals["high_prio"] += 1
+
+    X_PENDING_OUT.parent.mkdir(parents=True, exist_ok=True)
+    X_PENDING_OUT.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(
+        f"  [X-CLASSIFY] Classified {len(items)} tweets with {DECISION_MODEL} "
+        f"({totals['high_prio']} high-priority >=8) -> {X_PENDING_OUT}"
+    )
+    return {"processed": len(items), **totals}
+
+
 def yaml_quote(s: str) -> str:
     s = (s or "").replace("\\", "\\\\").replace('"', '\\"').replace("\n", " ")
     return f'"{s}"'
@@ -457,6 +518,11 @@ def run_rescore_all(api_key: str, workers: int = 10) -> dict[str, Any]:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Loom Decision 1 tagger & funnel summarizer")
     parser.add_argument("--x-pending", action="store_true", help="Tag X Likes pending_for_ai.json")
+    parser.add_argument(
+        "--x-classify-only",
+        action="store_true",
+        help="Classify & score pending_for_ai.json with Decision 1 only (skip summary/title generation)",
+    )
     parser.add_argument("--clippings", action="store_true", help="Tag untagged Clippings/Web & Clippings/Others notes")
     parser.add_argument("--rescore-all", action="store_true", help="Re-score ALL Clippings/ notes with Decision 1")
     parser.add_argument("--workers", type=int, default=8, help="Concurrent worker threads")
@@ -470,12 +536,14 @@ def main() -> None:
     out: dict[str, Any] = {}
     if args.x_pending:
         out["x_pending"] = run_x_pending(api_key, workers=args.workers)
+    if args.x_classify_only:
+        out["x_classify_only"] = run_x_classify_only(api_key, workers=args.workers)
     if args.clippings:
         out["clippings"] = run_clippings_untagged(api_key, workers=args.workers)
     if args.rescore_all:
         rep = run_rescore_all(api_key, workers=args.workers)
         out["rescore_all"] = {k: v for k, v in rep.items() if k != "top_articles_9_10"}
-    if not args.x_pending and not args.clippings and not args.rescore_all:
+    if not args.x_pending and not args.x_classify_only and not args.clippings and not args.rescore_all:
         parser.print_help()
         return
 
