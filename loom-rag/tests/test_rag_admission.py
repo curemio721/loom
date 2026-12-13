@@ -20,6 +20,17 @@ class TestPromotionRules(unittest.TestCase):
         self.assertFalse(is_clipping_promoted({"title": "X Post", "source": "x"}))
         self.assertFalse(is_clipping_promoted({"loom_img_enriched": True, "tags": ["AI", "bloom"]}))
 
+    def test_star_flag(self) -> None:
+        self.assertTrue(is_clipping_promoted({"star": True}))
+        self.assertTrue(is_clipping_promoted({"star": "true"}))
+        self.assertFalse(is_clipping_promoted({"star": False}))
+        self.assertFalse(is_clipping_promoted({"star": "false"}))
+        # star: false is default checkbox; explicit loom_rag or loom tag still promotes for backward compat
+        self.assertTrue(is_clipping_promoted({"star": False, "loom_rag": True}))
+        self.assertTrue(is_clipping_promoted({"star": False, "tags": ["loom"]}))
+        self.assertTrue(is_clipping_promoted({"loom": True}))
+        self.assertTrue(is_clipping_promoted({"in_loom": True}))
+
     def test_loom_rag_flag(self) -> None:
         self.assertTrue(is_clipping_promoted({"loom_rag": True}))
         self.assertTrue(is_clipping_promoted({"loom_rag": "true"}))
