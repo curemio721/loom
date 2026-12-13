@@ -20,14 +20,18 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import html as html_lib
 import json
 import re
 import shutil
 import sqlite3
 import subprocess
 import sys
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 
@@ -63,10 +67,11 @@ def load_manifest(raw_root: Path) -> dict[str, Any]:
             data = json.loads(mp.read_text(encoding="utf-8"))
             data.setdefault("pdfs", {})
             data.setdefault("videos", data.pop("youtube", {}))
+            data.setdefault("webpages", {})
             return data
         except Exception:
             pass
-    return {"pdfs": {}, "videos": {}}
+    return {"pdfs": {}, "videos": {}, "webpages": {}}
 
 
 def save_manifest(raw_root: Path, m: dict[str, Any]) -> None:
@@ -294,6 +299,226 @@ def parse_vtt_or_srt_to_sections(sub_path: Path, interval_sec: int = 180) -> lis
     return paras
 
 
+VIDEO_HOST_KEYWORDS = (
+    "youtube.com",
+    "youtu.be",
+    "bilibili.com",
+    "b23.tv",
+    "vimeo.com",
+    "twitch.tv",
+    "dailymotion.com",
+)
+
+
+def is_video_url(url: str) -> bool:
+    low = url.lower()
+    return any(k in low for k in VIDEO_HOST_KEYWORDS)
+
+
+def extract_known_video_id(url: str) -> str | None:
+    parsed = urllib.parse.urlparse(url)
+    host = parsed.netloc.lower()
+    if "youtube.com" in host:
+        qs = urllib.parse.parse_qs(parsed.query)
+        if "v" in qs and qs["v"]:
+            return qs["v"][0]
+    elif "youtu.be" in host:
+        vid = parsed.path.strip("/").split("/")[0]
+        if vid:
+            return vid
+    elif "bilibili.com" in host:
+        m = re.search(r"/(BV[0-9A-Za-z]+)", parsed.path)
+        if m:
+            return m.group(1)
+    return None
+
+
+def load_urls_file(raw_root: Path) -> list[tuple[str, str | None]]:
+    """Read URLs from Loom/raw/loom_urls.txt (optional non-URL lines act as topic hints)."""
+    url_file = raw_root / "loom_urls.txt"
+    if not url_file.exists():
+        return []
+    entries: list[tuple[str, str | None]] = []
+    seen: set[str] = set()
+    current_hint: str | None = None
+    for raw_line in url_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.startswith("#"):
+            hint_txt = line.lstrip("#").strip()
+            if hint_txt and not hint_txt.startswith("http"):
+                current_hint = hint_txt
+            continue
+        if re.match(r"^https?://", line, re.I):
+            if line not in seen:
+                seen.add(line)
+                entries.append((line, current_hint))
+        else:
+            # Non-URL heading line (e.g., "cs336", "cme295") -> use as soft topic hint
+            if len(line) <= 60:
+                current_hint = line
+    return entries
+
+
+class _SimpleHTMLToMarkdown(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.skip_depth = 0
+        self.in_title = False
+        self.title_parts: list[str] = []
+        self.parts: list[str] = []
+        self._link_href: str | None = None
+        self._link_text: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in ("script", "style", "noscript", "svg", "iframe"):
+            self.skip_depth += 1
+            return
+        if self.skip_depth > 0:
+            return
+        if t == "title":
+            self.in_title = True
+        elif t in ("h1", "h2", "h3", "h4"):
+            lvl = int(t[1])
+            self.parts.append(f"\n\n{'#' * lvl} ")
+        elif t in ("p", "div", "section", "article", "tr"):
+            self.parts.append("\n")
+        elif t == "br":
+            self.parts.append("\n")
+        elif t == "li":
+            self.parts.append("\n- ")
+        elif t in ("td", "th"):
+            self.parts.append(" | ")
+        elif t == "a":
+            attr_map = dict(attrs)
+            href = (attr_map.get("href") or "").strip()
+            if href and not href.startswith("#") and not href.startswith("javascript:"):
+                self._link_href = href
+                self._link_text = []
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in ("script", "style", "noscript", "svg", "iframe"):
+            if self.skip_depth > 0:
+                self.skip_depth -= 1
+            return
+        if self.skip_depth > 0:
+            return
+        if t == "title":
+            self.in_title = False
+        elif t in ("h1", "h2", "h3", "h4", "p", "tr"):
+            self.parts.append("\n")
+        elif t == "a" and self._link_href is not None:
+            txt = "".join(self._link_text).strip()
+            if txt:
+                self.parts.append(f"[{txt}]({self._link_href})")
+            self._link_href = None
+            self._link_text = []
+
+    def handle_data(self, data: str) -> None:
+        if self.skip_depth > 0:
+            return
+        if self.in_title:
+            self.title_parts.append(data)
+            return
+        if self._link_href is not None:
+            self._link_text.append(data)
+        else:
+            self.parts.append(data)
+
+    def get_result(self) -> tuple[str, str]:
+        title = re.sub(r"\s+", " ", html_lib.unescape("".join(self.title_parts))).strip()
+        body = html_lib.unescape("".join(self.parts))
+        lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in body.splitlines()]
+        cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+        return title, cleaned
+
+
+def ingest_webpages(
+    url_entries: list[tuple[str, str | None]],
+    raw_root: Path,
+    manifest: dict[str, Any],
+    cfg: dict[str, Any],
+    explicit_topic: str | None = None,
+) -> list[dict[str, Any]]:
+    if not url_entries:
+        return []
+    added = []
+    today = datetime.date.today().isoformat()
+    for url, hint in url_entries:
+        norm_url = url.split("#")[0]
+        prev = manifest["webpages"].get(norm_url)
+        if prev and (raw_root / prev.get("md_rel", "")).exists():
+            continue
+
+        print(f"  [WEB] Fetching webpage: {url}")
+        try:
+            req = urllib.request.Request(
+                url,
+                headers={"User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"},
+            )
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                raw_bytes = resp.read()
+                charset = resp.headers.get_content_charset() or "utf-8"
+                html_text = raw_bytes.decode(charset, errors="ignore")
+        except Exception as e:
+            print(f"  [WARN] Failed to fetch webpage {url}: {e}")
+            continue
+
+        parser = _SimpleHTMLToMarkdown()
+        parser.feed(html_text)
+        title, body_md = parser.get_result()
+        if not body_md:
+            print(f"  [WARN] Empty content extracted from {url}")
+            continue
+        if not title:
+            title = urllib.parse.urlparse(url).netloc
+
+        existing_topics = list_existing_topics(raw_root)
+        excerpt = (f"Topic hint: {hint}\n" if hint else "") + body_md[:1600]
+        topic = (
+            clean_topic_slug(explicit_topic)
+            if explicit_topic
+            else classify_topic(title, excerpt, existing_topics, cfg)
+        )
+        out_dir = raw_root / topic
+        out_dir.mkdir(parents=True, exist_ok=True)
+        print(f"  [CLASSIFY] {title[:60]} -> {topic}/")
+
+        out_md = out_dir / f"web-{slugify(title)}.md"
+        lines = [
+            "---",
+            f'title: "{title.replace(chr(34), chr(39))}"',
+            "source: web",
+            f"topic: {topic}",
+            f'url: "{url}"',
+            f"ingested: {today}",
+            "---",
+            "",
+            f"# {title}",
+            "",
+            f"> **Source URL**: {url}",
+            "",
+            body_md,
+            "",
+        ]
+        out_md.write_text("\n".join(lines), encoding="utf-8")
+        md_rel = out_md.relative_to(raw_root).as_posix()
+        manifest["webpages"][norm_url] = {
+            "title": title,
+            "topic": topic,
+            "url": url,
+            "chars": len(body_md),
+            "md_rel": md_rel,
+            "ingested": today,
+        }
+        added.append({"title": title, "topic": topic, "url": url, "chars": len(body_md), "md": md_rel})
+        print(f"  [WEB] {title[:60]} -> {md_rel} ({len(body_md):,} chars)")
+    return added
+
+
 def detect_video_source(url: str, extractor: str = "") -> str:
     low = (url + " " + extractor).lower()
     if "bilibili" in low or "b23.tv" in low:
@@ -303,14 +528,151 @@ def detect_video_source(url: str, extractor: str = "") -> str:
     return clean_topic_slug(extractor or "video")
 
 
+def format_transcript_paragraphs(text: str, sentences_per_para: int = 6) -> str:
+    """Split continuous verbatim ASR text into readable paragraphs for Markdown & chunking."""
+    cleaned = re.sub(r"\s+", " ", text).strip()
+    if not cleaned:
+        return ""
+    # Split on sentence boundaries (. ! ? 。 ！ ？)
+    sents = re.split(r"(?<=[.!?。！？])\s+", cleaned)
+    paras = []
+    for i in range(0, len(sents), sentences_per_para):
+        p = " ".join(s.strip() for s in sents[i : i + sentences_per_para] if s.strip())
+        if p:
+            paras.append(p)
+    return "\n\n".join(paras)
+
+
+def transcribe_audio_gemini(audio_path: Path, cfg: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Upload audio via Gemini Files API, transcribe with gemini-transcribe-1, and clean up."""
+    api_key = str(cfg.get("gemini_api_key") or "").strip()
+    if not api_key:
+        raise RuntimeError("Missing gemini_api_key in ~/.config/loom/config.json")
+    model = str(cfg.get("transcribe_model") or "gemini-transcribe-1").strip()
+    audio_bytes = audio_path.read_bytes()
+    ext = audio_path.suffix.lower()
+    mime_map = {
+        ".m4a": "audio/mp4",
+        ".mp4": "audio/mp4",
+        ".mp3": "audio/mpeg",
+        ".wav": "audio/wav",
+        ".ogg": "audio/ogg",
+        ".opus": "audio/ogg",
+        ".webm": "audio/webm",
+        ".flac": "audio/flac",
+    }
+    mime_type = mime_map.get(ext, "audio/mp4")
+
+    start_req = urllib.request.Request(
+        f"https://generativelanguage.googleapis.com/upload/v1beta/files?key={api_key}",
+        data=json.dumps({"file": {"display_name": audio_path.name}}).encode("utf-8"),
+        headers={
+            "X-Goog-Upload-Protocol": "resumable",
+            "X-Goog-Upload-Command": "start",
+            "X-Goog-Upload-Header-Content-Length": str(len(audio_bytes)),
+            "X-Goog-Upload-Header-Content-Type": mime_type,
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(start_req, timeout=30) as resp:
+        upload_url = resp.headers["X-Goog-Upload-URL"]
+
+    up_req = urllib.request.Request(
+        upload_url,
+        data=audio_bytes,
+        headers={
+            "Content-Length": str(len(audio_bytes)),
+            "X-Goog-Upload-Offset": "0",
+            "X-Goog-Upload-Command": "upload, finalize",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(up_req, timeout=180) as resp:
+        file_info = json.loads(resp.read().decode("utf-8"))["file"]
+
+    file_name = file_info["name"]
+    file_uri = file_info["uri"]
+    try:
+        while file_info.get("state") == "PROCESSING":
+            time.sleep(2)
+            with urllib.request.urlopen(
+                f"https://generativelanguage.googleapis.com/v1beta/{file_name}?key={api_key}", timeout=20
+            ) as r:
+                file_info = json.loads(r.read().decode("utf-8"))
+        if file_info.get("state") != "ACTIVE":
+            raise RuntimeError(f"Gemini file not ACTIVE: {file_info}")
+
+        payload = {
+            "contents": [
+                {
+                    "parts": [
+                        {"fileData": {"mimeType": mime_type, "fileUri": file_uri}},
+                        {"text": "Transcribe this audio verbatim in its original spoken language."},
+                    ]
+                }
+            ]
+        }
+        gen_req = urllib.request.Request(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(gen_req, timeout=600) as resp:
+            res = json.loads(resp.read().decode("utf-8"))
+        text = "".join(p.get("text", "") for p in res["candidates"][0]["content"]["parts"]).strip()
+        usage = res.get("usageMetadata", {})
+        return text, usage
+    finally:
+        try:
+            del_req = urllib.request.Request(
+                f"https://generativelanguage.googleapis.com/v1beta/{file_name}?key={api_key}",
+                method="DELETE",
+            )
+            urllib.request.urlopen(del_req, timeout=15)
+        except Exception:
+            pass
+
+
+def download_audio_for_transcribe(url: str, tmp_root: Path, vid: str, cookies_file: Path) -> Path | None:
+    """Download compact audio stream for Gemini Transcribe 1 fallback."""
+    is_bili = "bilibili" in url.lower() or "b23.tv" in url.lower()
+    out_tpl = str(tmp_root / f"audio_{vid}.%(ext)s")
+    cmd = [
+        "yt-dlp",
+        "--no-playlist",
+        "-f",
+        "30216/30232/bestaudio[ext=m4a]/bestaudio" if is_bili else "bestaudio[ext=m4a]/bestaudio",
+        "-o",
+        out_tpl,
+    ]
+    if is_bili:
+        # Bilibili domestic Akamai CDN requires direct connection to match playurl signed IP
+        cmd.extend(["--proxy", ""])
+        if cookies_file.exists():
+            cmd.extend(["--cookies", str(cookies_file)])
+    cmd.append(url)
+    res = subprocess.run(cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    matches = sorted(tmp_root.glob(f"audio_{vid}.*"))
+    if matches:
+        return matches[0]
+    if res.returncode != 0:
+        err_lines = [ln for ln in (res.stderr or "").splitlines() if "ERROR:" in ln]
+        if err_lines:
+            print(f"  [WARN] Audio download failed for transcribe: {err_lines[-1][:160]}")
+    return None
+
+
 def ingest_videos(
-    urls: list[str],
+    url_entries: list[tuple[str, str | None]],
     raw_root: Path,
     manifest: dict[str, Any],
     cfg: dict[str, Any],
     explicit_topic: str | None = None,
+    force_transcribe: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    if not urls:
+    if not url_entries:
         return [], []
 
     tmp_root = raw_root / ".video_tmp"
@@ -320,31 +682,52 @@ def ingest_videos(
     added = []
     no_subs = []
     today = datetime.date.today().isoformat()
+    hint_by_vid: dict[str, str] = {}
 
-    for url in urls:
+    for url, hint in url_entries:
+        known_vid = extract_known_video_id(url)
+        if not force_transcribe and known_vid and known_vid in manifest["videos"]:
+            prev_md = raw_root / manifest["videos"][known_vid].get("md_rel", "")
+            if prev_md.exists():
+                continue
+        if known_vid and hint:
+            hint_by_vid[known_vid] = hint
+
         print(f"  [VIDEO] Fetching subtitles & metadata: {url}")
+        sub_langs = "zh-CN,zh-Hans,ai-zh,en" if ("bilibili" in url.lower() or "b23.tv" in url.lower()) else "en-orig,en,zh-Hans"
         cmd = [
             "yt-dlp",
+            "--ignore-errors",
             "--skip-download",
             "--write-sub",
             "--write-auto-sub",
             "--sub-lang",
-            "en,en-US,en-orig,zh-Hans,zh-CN,zh-Hant,zh,ai-zh,ja",
+            sub_langs,
             "--sub-format",
             "vtt/srt/best",
+            "--sleep-subtitles",
+            "2",
             "--write-info-json",
             "-o",
             str(tmp_root / "%(id)s.%(ext)s"),
         ]
-        if cookies_file.exists():
+        # Only expand playlist for pure /playlist?list= URLs; single watch?v=...&list=... stays single-video
+        if "/playlist?" not in url.lower():
+            cmd.append("--no-playlist")
+        if cookies_file.exists() and ("bilibili" in url.lower() or "b23.tv" in url.lower()):
             cmd.extend(["--cookies", str(cookies_file)])
         cmd.append(url)
-        subprocess.run(cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        res = subprocess.run(cmd, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        if res.returncode != 0:
+            err_lines = [ln for ln in (res.stderr or "").splitlines() if "ERROR:" in ln]
+            if err_lines:
+                print(f"  [WARN] yt-dlp error: {err_lines[-1][:180]}")
+        time.sleep(2)
 
     for info_fp in sorted(tmp_root.glob("*.info.json")):
         info = json.loads(info_fp.read_text(encoding="utf-8", errors="ignore"))
         vid = str(info.get("id") or info_fp.name.replace(".info.json", ""))
-        if vid in manifest["videos"]:
+        if not force_transcribe and vid in manifest["videos"]:
             continue
 
         title = str(info.get("title") or vid)
@@ -358,21 +741,49 @@ def ingest_videos(
         if len(upload_date) == 8:
             upload_date = f"{upload_date[:4]}-{upload_date[4:6]}-{upload_date[6:]}"
 
-        # Pick best subtitle file
-        sub_files = list(tmp_root.glob(f"{vid}.*.vtt")) + list(tmp_root.glob(f"{vid}.*.srt"))
-        if not sub_files:
-            print(f"  [NO-SUB] {title} ({source_tag}, {dur // 60}m) — 无可用字幕（B站等无CC视频后续可走 Gemini Transcribe 1 转写）")
-            no_subs.append({"id": vid, "title": title, "source": source_tag, "url": webpage, "duration_min": dur // 60})
-            continue
+        # Pick best subtitle file unless force_transcribe is requested
+        sub_files = [] if force_transcribe else (list(tmp_root.glob(f"{vid}.*.vtt")) + list(tmp_root.glob(f"{vid}.*.srt")))
+        sections: list[tuple[str, int, str]] = []
+        transcribe_text: str | None = None
+        transcript_engine = "platform-sub"
+        transcribe_usage: dict[str, Any] = {}
 
-        sub_files.sort(key=lambda p: (0 if ".en." in p.name or ".zh" in p.name else 1, p.name))
-        sections = parse_vtt_or_srt_to_sections(sub_files[0])
+        if sub_files:
+            sub_files.sort(key=lambda p: (0 if ".en-orig." in p.name or ".en." in p.name or ".zh" in p.name else 1, p.name))
+            sections = parse_vtt_or_srt_to_sections(sub_files[0])
+
+        # Automatic fallback to Gemini Transcribe 1 when no subtitles exist (or --transcribe forced)
         if not sections:
+            if cfg.get("gemini_api_key") and webpage:
+                reason = "--transcribe forced" if force_transcribe else "no subtitles"
+                print(f"  [TRANSCRIBE] {title[:55]} ({dur // 60}m, {reason}) -> downloading audio & calling gemini-transcribe-1...")
+                audio_fp = download_audio_for_transcribe(webpage, tmp_root, vid, cookies_file)
+                if audio_fp is not None:
+                    try:
+                        raw_asr, transcribe_usage = transcribe_audio_gemini(audio_fp, cfg)
+                        if raw_asr:
+                            transcribe_text = format_transcript_paragraphs(raw_asr)
+                            transcript_engine = str(cfg.get("transcribe_model") or "gemini-transcribe-1")
+                            in_tok = transcribe_usage.get("promptTokenCount", 0)
+                            out_tok = transcribe_usage.get("candidatesTokenCount", 0)
+                            est_usd = (in_tok / 1e6) * 1.25 + (out_tok / 1e6) * 8.5
+                            print(f"  [TRANSCRIBE] Done: {len(transcribe_text):,} chars | tokens={in_tok:,} in / {out_tok:,} out (~${est_usd:.4f})")
+                    except Exception as te:
+                        print(f"  [WARN] Gemini Transcribe failed for {vid}: {te}")
+                    finally:
+                        if audio_fp.exists():
+                            audio_fp.unlink()
+
+        if not sections and not transcribe_text:
+            print(f"  [NO-SUB] {title} ({source_tag}, {dur // 60}m) — 无可用字幕且音频转写失败")
             no_subs.append({"id": vid, "title": title, "source": source_tag, "url": webpage, "duration_min": dur // 60})
             continue
 
         # Classify BEFORE writing into final topic subfolder
-        sample = (desc[:800] + "\n" + " ".join(t for _, _, t in sections[:2]))[:1800]
+        vid_hint = hint_by_vid.get(vid)
+        hint_prefix = f"User group hint: {vid_hint}\n" if vid_hint else ""
+        content_sample = " ".join(t for _, _, t in sections[:2]) if sections else (transcribe_text or "")[:1000]
+        sample = (hint_prefix + desc[:800] + "\n" + content_sample)[:1800]
         existing_topics = list_existing_topics(raw_root)
         topic = (
             clean_topic_slug(explicit_topic)
@@ -383,7 +794,10 @@ def ingest_videos(
         out_dir.mkdir(parents=True, exist_ok=True)
         print(f"  [CLASSIFY] {title[:60]} -> {topic}/")
 
-        out_md = out_dir / f"{source_tag}-{slugify(title)}.md"
+        lec_m = re.search(r"\b(?:lecture|lec)\s*0*(\d+)\b", title, re.I)
+        lec_prefix = f"lec{int(lec_m.group(1)):02d}-" if lec_m else ""
+        safe_vid = re.sub(r"[^a-zA-Z0-9_-]+", "", vid)[:20]
+        out_md = out_dir / f"{source_tag}-{lec_prefix}{slugify(title, max_len=64)}-{safe_vid}.md"
         lines = [
             "---",
             f'title: "{title.replace(chr(34), chr(39))}"',
@@ -393,21 +807,27 @@ def ingest_videos(
             f'published: "{upload_date}"',
             f'author: "{uploader}"',
             f"duration_min: {dur // 60}",
+            f"transcript_engine: {transcript_engine}",
             f"ingested: {today}",
             "---",
             "",
             f"# {title}",
             "",
-            f"> **Channel**: {uploader} | **Duration**: {dur // 60} min | **URL**: {webpage}",
+            f"> **Channel**: {uploader} | **Duration**: {dur // 60} min | **Transcript**: `{transcript_engine}` | **URL**: {webpage}",
             "",
         ]
         total_chars = 0
-        for stamp, sec, body in sections:
-            total_chars += len(body)
-            ts_link = f"[{stamp}]({webpage}&t={sec}s)" if "youtube.com/watch" in webpage else f"[{stamp}]({webpage})"
-            lines.append(f"## {ts_link}")
-            lines.append("")
-            lines.append(body)
+        if sections:
+            for stamp, sec, body in sections:
+                total_chars += len(body)
+                ts_link = f"[{stamp}]({webpage}&t={sec}s)" if "youtube.com/watch" in webpage else f"[{stamp}]({webpage})"
+                lines.append(f"## {ts_link}")
+                lines.append("")
+                lines.append(body)
+                lines.append("")
+        elif transcribe_text:
+            total_chars = len(transcribe_text)
+            lines.append(transcribe_text)
             lines.append("")
 
         out_md.write_text("\n".join(lines), encoding="utf-8")
@@ -486,6 +906,10 @@ def build_catalog(raw_root: Path, db_path: Path) -> dict[str, Any]:
             ref = str(meta.get("original_pdf") or "")
             if "/" in ref:
                 ref = Path(ref).name
+        elif source == "web":
+            scale = f"{max(1, chars // 1024)} KB"
+            type_label = "WEB"
+            ref = str(meta.get("url") or "")
         else:
             total_videos += 1
             dur = meta.get("duration_min")
@@ -533,7 +957,7 @@ def build_catalog(raw_root: Path, db_path: Path) -> dict[str, Any]:
             safe_title = it["title"].replace("|", "\\|")
             ref = it["ref"]
             if ref.startswith("http"):
-                ref_cell = f"[原视频]({ref})"
+                ref_cell = f"[原网页]({ref})" if it["type"] == "WEB" else f"[原视频]({ref})"
             elif ref:
                 ref_cell = f"`{ref}`"
             else:
@@ -562,6 +986,7 @@ def main() -> None:
     parser.add_argument("--topic", type=str, default=None, help="Optional explicit topic subfolder (default: AI auto-classify)")
     parser.add_argument("--url", "--yt", dest="urls", nargs="*", default=[], help="Video or playlist URLs (YouTube, Bilibili, etc.)")
     parser.add_argument("--force-pdf", action="store_true", help="Re-convert all PDFs even if unchanged")
+    parser.add_argument("--transcribe", action="store_true", help="Force Gemini Transcribe 1 original-audio transcription instead of platform subtitles")
     parser.add_argument("--no-index", action="store_true", help="Skip Loom RAG indexing step")
     parser.add_argument("--catalog-only", action="store_true", help="Only refresh CATALOG.md & Obsidian catalog")
     args = parser.parse_args()
@@ -585,10 +1010,27 @@ def main() -> None:
     if not pdfs:
         print("  (no new or modified PDFs)")
 
-    print("=== Step 2: Classify & Fetch Video Transcripts ===")
-    videos, no_subs = ingest_videos(args.urls, raw_root, manifest, cfg, explicit_topic=args.topic)
-    if not videos and not no_subs:
-        print("  (no new video transcripts)")
+    print("=== Step 2: Classify & Fetch Video Transcripts / Webpages ===")
+    file_url_entries = load_urls_file(raw_root)
+    cli_url_entries = [(u, None) for u in args.urls]
+    seen_u: set[str] = set()
+    all_url_entries: list[tuple[str, str | None]] = []
+    for u, h in file_url_entries + cli_url_entries:
+        if u not in seen_u:
+            seen_u.add(u)
+            all_url_entries.append((u, h))
+    if file_url_entries:
+        print(f"  [URLS] Loaded {len(file_url_entries)} URL(s) from loom_urls.txt")
+
+    video_entries = [(u, h) for u, h in all_url_entries if is_video_url(u)]
+    web_entries = [(u, h) for u, h in all_url_entries if not is_video_url(u)]
+
+    videos, no_subs = ingest_videos(
+        video_entries, raw_root, manifest, cfg, explicit_topic=args.topic, force_transcribe=args.transcribe
+    )
+    webpages = ingest_webpages(web_entries, raw_root, manifest, cfg, explicit_topic=args.topic)
+    if not videos and not no_subs and not webpages:
+        print("  (no new video transcripts or webpages)")
 
     save_manifest(raw_root, manifest)
 
@@ -616,7 +1058,7 @@ def main() -> None:
     print(
         "\nSUMMARY_JSON:"
         + json.dumps(
-            {"pdfs": pdfs, "videos": videos, "no_subs": no_subs, "rag": sync_res, "catalog": cat},
+            {"pdfs": pdfs, "videos": videos, "webpages": webpages, "no_subs": no_subs, "rag": sync_res, "catalog": cat},
             ensure_ascii=False,
         )
     )

@@ -181,9 +181,9 @@ def parse_markdown_note(fp: Path, scope_root: Path, rel_prefix: str = "") -> dic
 
     raw_prio = meta.get("priority", 0)
     try:
-        priority = int(raw_prio)
+        priority = round(float(raw_prio), 2)
     except Exception:
-        priority = 0
+        priority = 0.0
 
     has_video = bool(meta.get("has_video", False))
     tags_val = meta.get("tags") or []
@@ -636,6 +636,112 @@ class ObsidianRAG:
             "elapsed_sec": round(time.time() - t0, 2),
         }
 
+    def _decision1_rerank(
+        self,
+        query: str,
+        candidates: list[dict[str, Any]],
+        reading_goal: str | None = None,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Rerank retrieved candidates by reading priority using gemini-decision-1 (Decisions API)."""
+        if not self.gemini_api_key or len(candidates) <= 1:
+            return candidates, {"used": False}
+
+        t0 = time.time()
+        goal_line = f"Reading goal: {reading_goal}\n" if reading_goal else ""
+        ctx_parts = [f"User query: {query}\n{goal_line}\nCandidates to prioritize:\n"]
+        questions: dict[str, Any] = {}
+        tier_criteria = {
+            "read_first": (
+                "High-density practical guide, foundational deep-dive, primary paper/lecture, "
+                "or directly actionable workflow the user should read FIRST for this query."
+            ),
+            "read_later": (
+                "Useful supplementary perspective, secondary case study, or advanced detail "
+                "worth reading AFTER the top picks."
+            ),
+            "skip_or_skim": (
+                "Brief news announcement, event teaser, low-density remark, tangential mention, "
+                "or redundant item that can be skimmed or skipped."
+            ),
+        }
+
+        for idx, item in enumerate(candidates, 1):
+            summary_txt = (item.get("summary") or "").strip()
+            snippet_txt = (item.get("snippet") or "").strip()[:360]
+            ctx_parts.append(
+                f"[Item {idx}] Title: {item.get('title', '')} | Source: {item.get('source', '')} | "
+                f"Date: {item.get('published', '')} | StoredPriority: {item.get('priority', 0)}\n"
+                f"Summary: {summary_txt}\nExcerpt: {snippet_txt}\n"
+            )
+            questions[f"tier_{idx}"] = {
+                "type": "choice",
+                "instructions": f"Classify Item {idx}'s reading priority for the user query and goal.",
+                "criteria": tier_criteria,
+            }
+            questions[f"rel_{idx}"] = {
+                "type": "noul",
+                "instructions": f"Is Item {idx} highly relevant, substantive, and high-value for the user query?",
+            }
+
+        payload = {
+            "model": "gemini-decision-1",
+            "input": "\n".join(ctx_parts),
+            "questions": questions,
+        }
+        req = urllib.request.Request(
+            "https://generativelanguage.googleapis.com/v1beta/decisions",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "x-goog-api-key": self.gemini_api_key},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except Exception as e:
+            return candidates, {"used": False, "error": str(e)[:160]}
+
+        answers = data.get("answers", {})
+        usage = data.get("usage", {})
+        tier_rank_map = {"read_first": 3, "read_later": 2, "skip_or_skim": 1}
+        tier_label_map = {
+            "read_first": "① 优先精读",
+            "read_later": "② 进阶参考",
+            "skip_or_skim": "③ 速览/可略",
+        }
+
+        enriched: list[tuple[tuple[int, float, float], dict[str, Any]]] = []
+        tier_counts = {"read_first": 0, "read_later": 0, "skip_or_skim": 0}
+        for idx, item in enumerate(candidates, 1):
+            t_ans = answers.get(f"tier_{idx}", {})
+            r_ans = answers.get(f"rel_{idx}", {})
+            tier = str(t_ans.get("choice") or "read_later")
+            if tier not in tier_rank_map:
+                tier = "read_later"
+            tier_counts[tier] += 1
+            rel_prob = float(r_ans.get("noul", 0.5))
+            tier_conf = float(t_ans.get("confidence", 0.5))
+            out_item = dict(item)
+            out_item["reading_tier"] = tier
+            out_item["reading_tier_label"] = tier_label_map[tier]
+            out_item["decision_score"] = round(rel_prob, 4)
+            out_item["tier_confidence"] = round(tier_conf, 4)
+            # Sort by tier rank, then calibrated relevance probability, then original RRF score
+            sort_key = (tier_rank_map[tier], rel_prob, float(item.get("score", 0.0)))
+            enriched.append((sort_key, out_item))
+
+        enriched.sort(key=lambda x: x[0], reverse=True)
+        in_tok = int(usage.get("total_input_tokens", 0))
+        meta = {
+            "used": True,
+            "model": "gemini-decision-1",
+            "candidates_evaluated": len(candidates),
+            "tier_counts": tier_counts,
+            "input_tokens": in_tok,
+            "est_cost_usd": round((in_tok / 1e6) * 0.10, 6),
+            "elapsed_ms": round((time.time() - t0) * 1000),
+        }
+        return [x[1] for x in enriched], meta
+
     def search(
         self,
         query: str,
@@ -648,6 +754,8 @@ class ObsidianRAG:
         has_video: bool | None = None,
         date_from: str | None = None,
         auto_sync: bool = True,
+        rerank: bool = True,
+        reading_goal: str | None = None,
     ) -> dict[str, Any]:
         if auto_sync:
             self.sync(force=False)
@@ -665,7 +773,7 @@ class ObsidianRAG:
             params.append(subfolder)
         if min_priority is not None:
             where_clauses.append("d.priority >= ?")
-            params.append(int(min_priority))
+            params.append(float(min_priority))
         if status:
             where_clauses.append("d.status = ?")
             params.append(status)
@@ -745,7 +853,8 @@ class ObsidianRAG:
                 if did not in doc_best or rrf > doc_best[did][0]:
                     doc_best[did] = (rrf, r, vec_score_map.get(cid, 0.0), fts_rank.get(cid))
 
-            ranked = sorted(doc_best.values(), key=lambda x: x[0], reverse=True)[:top_k]
+            pool_k = min(24, max(top_k * 3, 18)) if (rerank and self.gemini_api_key) else top_k
+            ranked = sorted(doc_best.values(), key=lambda x: x[0], reverse=True)[:pool_k]
 
             results = []
             for rrf, r, vsim, frank in ranked:
@@ -771,7 +880,16 @@ class ObsidianRAG:
                     }
                 )
 
-        return {"query": query, "results": results, "total_candidates": len(rows)}
+        rerank_meta: dict[str, Any] = {"used": False}
+        if rerank and self.gemini_api_key and len(results) > 1:
+            results, rerank_meta = self._decision1_rerank(query, results, reading_goal=reading_goal)
+
+        return {
+            "query": query,
+            "results": results[:top_k],
+            "total_candidates": len(rows),
+            "rerank": rerank_meta,
+        }
 
     def list_notes(
         self,
@@ -799,7 +917,7 @@ class ObsidianRAG:
             params.append(subfolder)
         if min_priority is not None:
             where_clauses.append("priority >= ?")
-            params.append(int(min_priority))
+            params.append(float(min_priority))
         if status:
             where_clauses.append("status = ?")
             params.append(status)

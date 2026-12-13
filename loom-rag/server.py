@@ -36,19 +36,24 @@ def search_vault(
     status: Optional[str] = None,
     has_video: Optional[bool] = None,
     date_from: Optional[str] = None,
+    rerank: bool = True,
+    reading_goal: Optional[str] = None,
 ) -> str:
     """
-    Hybrid search (local multilingual vector + SQLite FTS5 keyword + RRF) over Loom RAG (Loom/raw/ + promoted Clippings/).
+    Hybrid search (Gemini Embedding 2 + SQLite FTS5 + RRF + Gemini Decision 1 reading-priority reranking)
+    over Loom RAG (iCloud Loom/raw/ + promoted Obsidian Clippings/).
     Args:
         query: Natural language question or keywords (Chinese or English).
         top_k: Number of results to return (default 8, max 20).
         source: Filter by source: 'pdf', 'youtube', 'bilibili', 'x', 'x-article', 'xiaohongshu', 'wechat', 'web'.
-        category: Filter by category (e.g. 'AI/大模型', '编程/开发', '科研/论文', '设计/视觉', '摄影/影像').
+        category: Filter by category (e.g. 'AI与Agent', 'AI科研', 'AI开发与开源', '投资与交易').
         subfolder: Filter by subfolder under Loom/raw/ or promoted Clippings/.
         min_priority: Minimum priority score (1-10), e.g. 8 for high-priority notes.
         status: Filter by reading status ('unread', 'read', 'skipped').
         has_video: Filter by whether the note contains video (true/false).
         date_from: Filter notes published on or after YYYY-MM-DD.
+        rerank: Use gemini-decision-1 to classify reading priority (① 优先精读 / ② 进阶参考 / ③ 速览/可略) and rerank (default True).
+        reading_goal: Optional explicit reading goal to steer Decision 1 prioritization (e.g. '入门实操教程优先').
     """
     k = max(1, min(int(top_k), 20))
     res = get_rag().search(
@@ -61,6 +66,8 @@ def search_vault(
         status=status,
         has_video=has_video,
         date_from=date_from,
+        rerank=rerank,
+        reading_goal=reading_goal,
     )
     return json.dumps(res, ensure_ascii=False, indent=2)
 
