@@ -38,13 +38,13 @@ def search_vault(
     date_from: Optional[str] = None,
 ) -> str:
     """
-    Hybrid search (local multilingual vector + SQLite FTS5 keyword + RRF) over Obsidian Clippings/.
+    Hybrid search (local multilingual vector + SQLite FTS5 keyword + RRF) over Loom RAG (Loom/raw/ + promoted Clippings/).
     Args:
         query: Natural language question or keywords (Chinese or English).
         top_k: Number of results to return (default 8, max 20).
-        source: Filter by source: 'x', 'x-article', 'xiaohongshu', 'wechat', 'web', 'bilibili'.
+        source: Filter by source: 'pdf', 'youtube', 'bilibili', 'x', 'x-article', 'xiaohongshu', 'wechat', 'web'.
         category: Filter by category (e.g. 'AI/大模型', '编程/开发', '科研/论文', '设计/视觉', '摄影/影像').
-        subfolder: Filter by subfolder under Clippings/ ('X', 'Xiaohongshu', 'Others').
+        subfolder: Filter by subfolder under Loom/raw/ or promoted Clippings/.
         min_priority: Minimum priority score (1-10), e.g. 8 for high-priority notes.
         status: Filter by reading status ('unread', 'read', 'skipped').
         has_video: Filter by whether the note contains video (true/false).
@@ -110,14 +110,14 @@ def list_notes(
 
 @mcp.tool()
 def get_vault_stats() -> str:
-    """Return statistics of the indexed Obsidian Clippings/ knowledge base."""
+    """Return statistics of the indexed Loom RAG knowledge base (Loom/raw/ + promoted Clippings/)."""
     return json.dumps(get_rag().stats(), ensure_ascii=False, indent=2)
 
 
 @mcp.tool()
 def sync_index(force: bool = False) -> str:
     """
-    Sync the local RAG index with Obsidian Clippings/ (auto-detects added, modified, and deleted notes).
+    Sync the local RAG index with Loom/raw/ and promoted Obsidian Clippings/ (auto-detects added, modified, deleted, and unpromoted notes).
     Args:
         force: If true, rebuild the entire index from scratch.
     """
