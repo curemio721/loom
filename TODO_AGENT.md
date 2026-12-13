@@ -1,0 +1,19 @@
+# Loom — Agent 待办（TODO_AGENT）
+
+> 更新日期：2026-12-13 · 约定：`[ ]` 待办 / `[▶]` 进行中 / `[x]` 已完成  
+> 供跨对话与多 Agent 共享读取与更新。
+
+## 进行中 / 待办
+
+- [ ] （待主人确认）同步更新 Obsidian `Clippings/收藏库.base` 与 `Clippings/收藏侧栏导航.base` 的筛选条件至 `read` / `star`
+- [ ] 持续运行每日 22:00 `Daily X Likes Sync (Obsidian)` 定时任务（仅在 Cookie 过期或出现 ≥ 9 分高优内容时提醒）
+- [ ] 后续随论文库增长，按需完善 `Loom/raw/` 精读论文元数据规范与活教材回填联动
+
+## 已完成
+
+- [x] Loom RAG 与 Obsidian `Clippings/` 解耦，重建纯净 `index.db`（仅保留 `Loom/raw/` 与手动晋升笔记）
+- [x] 新增 `loom_decision_tagger.py --x-classify-only`（仅调用 Decision 1 分类打分，零 Flash API）
+- [x] 更新 `x_likes_apply.py`：改为 `star: false` + `read: false`（Obsidian Checkbox），移除 `status`、`summary` 与正文顶部 `AI 摘要`
+- [x] 对齐 `loom-rag/rag_engine.py` 以 `star: true` 作为 `Clippings/` 晋升准入开关
+- [x] 批量无损迁移 Obsidian `Clippings/` 下 2,089 篇旧笔记（X 1,519 / 小红书 563 / Others 7）
+- [x] 更新每日 22:00 定时任务为 Decision 1 分类 + Agent 自身生成标题与翻译
