@@ -14,8 +14,8 @@ Then applies a cost-effective Funnel Summarizer:
   - Translates non-Chinese X posts fluently when `needs_translation=true`.
 
 Modes:
-  --x-pending        Tag `~/.config/x-to-obsidian/pending_for_ai.json` -> `pending_ai_meta.json`
-  --x-classify-only  Classify & score `pending_for_ai.json` with Decision 1 ONLY (no summary/title LLM calls)
+  --x-pending        [DISABLED] X Likes Decision 1 / Flash scoring is disabled (no-op)
+  --x-classify-only  [DISABLED] X Likes Decision 1 scoring is disabled (no-op)
   --clippings        Tag untagged notes in `Clippings/Web/` and `Clippings/Others/` (Obsidian Web Clipper)
 """
 from __future__ import annotations
@@ -195,117 +195,16 @@ def generate_summary_and_meta(
     return parsed, in_tok, out_tok
 
 
-def run_x_pending(api_key: str, workers: int = 5) -> dict[str, Any]:
-    if not X_PENDING_IN.exists():
-        print("  (no pending_for_ai.json found)")
-        return {"processed": 0}
-    items = json.loads(X_PENDING_IN.read_text(encoding="utf-8"))
-    if not items:
-        print("  (pending_for_ai.json is empty)")
-        return {"processed": 0}
-
-    results: dict[str, Any] = {}
-    totals = {"d_in": 0, "g_in": 0, "g_out": 0, "high_prio": 0}
-
-    def handle(it: dict[str, Any]) -> tuple[str, dict[str, Any], int, int, int]:
-        tid = str(it["id"])
-        is_art = bool(it.get("is_article"))
-        ex_title = str(it.get("article_title") or it.get("title") or "").strip()
-        needs_tr = bool(it.get("needs_translation"))
-        ctx = f"Author: {it.get('author', '')}\nTitle: {ex_title}\nText:\n{it.get('text', '')}"
-        cat, prio, _, d_tok = classify_and_score_decision1(ctx, api_key)
-        meta, g_in, g_out = generate_summary_and_meta(
-            ctx,
-            priority=prio,
-            api_key=api_key,
-            is_article=is_art,
-            existing_title=ex_title,
-            needs_translation=needs_tr,
-        )
-        out = {
-            "title": (meta.get("title") or ex_title or f"X 推文 {tid[-6:]}").strip(),
-            "category": cat,
-            "summary": (meta.get("summary") or "").strip(),
-            "priority": prio,
-        }
-        if needs_tr and meta.get("translation"):
-            out["translation"] = str(meta["translation"]).strip()
-        return tid, out, d_tok, g_in, g_out
-
-    with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
-        futs = [ex.submit(handle, it) for it in items]
-        for fut in as_completed(futs):
-            tid, out, d_tok, g_in, g_out = fut.result()
-            results[tid] = out
-            totals["d_in"] += d_tok
-            totals["g_in"] += g_in
-            totals["g_out"] += g_out
-            if out["priority"] >= 8:
-                totals["high_prio"] += 1
-
-    X_PENDING_OUT.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"  [X-TAG] Tagged {len(results)} tweets ({totals['high_prio']} high-priority >=8) -> {X_PENDING_OUT}")
-    return {"processed": len(results), **totals}
+def run_x_pending(api_key: str = "", workers: int = 5) -> dict[str, Any]:
+    """Disabled: X Likes no longer calls gemini-decision-1 or Flash API for priority/title/summary."""
+    print("  [X-TAG] Disabled: X Likes scoring (gemini-decision-1 / Flash) is turned off; skipping.")
+    return {"processed": 0, "disabled": True, "reason": "x_likes_scoring_disabled"}
 
 
-def run_x_classify_only(api_key: str, workers: int = 8) -> dict[str, Any]:
-    """Classify & score pending X tweets using ONLY gemini-decision-1 (zero Flash/Pro summary calls)."""
-    if not X_PENDING_IN.exists():
-        print("  (no pending_for_ai.json found)")
-        return {"processed": 0}
-    items = json.loads(X_PENDING_IN.read_text(encoding="utf-8"))
-    if not items:
-        print("  (pending_for_ai.json is empty)")
-        return {"processed": 0}
-
-    existing_meta: dict[str, Any] = {}
-    if X_PENDING_OUT.exists():
-        try:
-            loaded = json.loads(X_PENDING_OUT.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict):
-                existing_meta = loaded
-        except Exception:
-            existing_meta = {}
-
-    results: dict[str, Any] = dict(existing_meta)
-    totals = {"d_in": 0, "high_prio": 0}
-
-    def handle(it: dict[str, Any]) -> tuple[str, dict[str, Any], int]:
-        tid = str(it["id"])
-        ex_title = str(it.get("article_title") or it.get("title") or "").strip()
-        ctx = f"Author: {it.get('author', '')}\nTitle: {ex_title}\nText:\n{it.get('text', '')}"
-        cat, prio, _, d_tok = classify_and_score_decision1(ctx, api_key)
-
-        prev = existing_meta.get(tid) if isinstance(existing_meta.get(tid), dict) else {}
-        out: dict[str, Any] = {}
-        if prev.get("title"):
-            out["title"] = str(prev["title"]).strip()
-        elif ex_title:
-            out["title"] = ex_title
-        if prev.get("translation"):
-            out["translation"] = str(prev["translation"]).strip()
-        elif it.get("translation"):
-            out["translation"] = str(it["translation"]).strip()
-        out["category"] = cat
-        out["priority"] = prio
-        return tid, out, d_tok
-
-    with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
-        futs = [ex.submit(handle, it) for it in items]
-        for fut in as_completed(futs):
-            tid, out, d_tok = fut.result()
-            results[tid] = out
-            totals["d_in"] += d_tok
-            if out["priority"] >= 8:
-                totals["high_prio"] += 1
-
-    X_PENDING_OUT.parent.mkdir(parents=True, exist_ok=True)
-    X_PENDING_OUT.write_text(json.dumps(results, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(
-        f"  [X-CLASSIFY] Classified {len(items)} tweets with {DECISION_MODEL} "
-        f"({totals['high_prio']} high-priority >=8) -> {X_PENDING_OUT}"
-    )
-    return {"processed": len(items), **totals}
+def run_x_classify_only(api_key: str = "", workers: int = 8) -> dict[str, Any]:
+    """Disabled: X Likes no longer calls gemini-decision-1 for priority/category scoring."""
+    print("  [X-CLASSIFY] Disabled: X Likes Decision 1 scoring is turned off; skipping.")
+    return {"processed": 0, "disabled": True, "reason": "x_likes_scoring_disabled"}
 
 
 def yaml_quote(s: str) -> str:
@@ -396,10 +295,12 @@ def run_clippings_untagged(api_key: str, workers: int = 4) -> dict[str, Any]:
 
 
 def run_rescore_all(api_key: str, workers: int = 10) -> dict[str, Any]:
-    """Re-score ALL Clippings/ notes with gemini-decision-1 and sync SQLite metadata with zero re-embedding."""
+    """Re-score non-X Clippings/ notes with gemini-decision-1 and sync SQLite metadata with zero re-embedding."""
     t0 = time.time()
-    all_mds = sorted(CLIPPINGS_ROOT.rglob("*.md"))
-    print(f"=== Rescoring {len(all_mds)} Clippings/ notes with {DECISION_MODEL} (workers={workers}) ===")
+    all_mds = sorted(
+        md for md in CLIPPINGS_ROOT.rglob("*.md") if md.relative_to(CLIPPINGS_ROOT).parts[0] != "X"
+    )
+    print(f"=== Rescoring {len(all_mds)} Clippings/ notes (excluding Clippings/X/) with {DECISION_MODEL} (workers={workers}) ===")
 
     lock = threading.Lock()
     dist: dict[int, int] = {i: 0 for i in range(1, 11)}
@@ -528,10 +429,17 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=8, help="Concurrent worker threads")
     args = parser.parse_args()
 
-    cfg = load_config()
-    api_key = str(cfg.get("gemini_api_key") or "").strip()
-    if not api_key:
-        raise SystemExit("Missing gemini_api_key in ~/.config/loom/config.json")
+    if not args.x_pending and not args.x_classify_only and not args.clippings and not args.rescore_all:
+        parser.print_help()
+        return
+
+    needs_api_key = bool(args.clippings or args.rescore_all)
+    api_key = ""
+    if needs_api_key:
+        cfg = load_config()
+        api_key = str(cfg.get("gemini_api_key") or "").strip()
+        if not api_key:
+            raise SystemExit("Missing gemini_api_key in ~/.config/loom/config.json")
 
     out: dict[str, Any] = {}
     if args.x_pending:
@@ -543,9 +451,6 @@ def main() -> None:
     if args.rescore_all:
         rep = run_rescore_all(api_key, workers=args.workers)
         out["rescore_all"] = {k: v for k, v in rep.items() if k != "top_articles_9_10"}
-    if not args.x_pending and not args.x_classify_only and not args.clippings and not args.rescore_all:
-        parser.print_help()
-        return
 
     print("TAGGER_JSON:" + json.dumps(out, ensure_ascii=False))
 

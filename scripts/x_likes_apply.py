@@ -32,11 +32,153 @@ OUT_ATTACH_DIR = VAULT_ROOT / "Attachments" / "x"
 UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
 
 
-def sanitize_filename(name: str, max_len: int = 48) -> str:
-    name = re.sub(r'[\\/:*?"<>|\r\n]+', " ", name)
-    name = re.sub(r"\s+", " ", name).strip()
+def is_cjk_dominant(text: str) -> bool:
+    sample = re.sub(r"\s+", "", text or "")[:60]
+    if not sample:
+        return False
+    cjk_count = len(re.findall(r"[\u4e00-\u9fff]", sample))
+    return cjk_count >= 2 and (cjk_count / len(sample) >= 0.15 or cjk_count >= 6)
+
+
+def _is_intra_token_punct(s: str, idx: int) -> bool:
+    """判断 ASCII '.'、':'、',' 是否位于字母/数字之间（如 Qwen3.5、Claude 3.7、10:30、1,000）。"""
+    if idx <= 0 or idx + 1 >= len(s):
+        return False
+    return (
+        s[idx] in ".:,"
+        and s[idx - 1].isascii()
+        and s[idx - 1].isalnum()
+        and s[idx + 1].isascii()
+        and s[idx + 1].isalnum()
+    )
+
+
+def strip_leading_tweet_noise(text: str) -> str:
+    """剥离正文开头的 RT 前缀、@mention 与 https://... 裸链接，并清理残留裸链接。"""
+    s = html_lib.unescape(text or "").replace("\r\n", "\n").replace("\r", "\n")
+    leading_patterns = (
+        re.compile(r"^\s*RT\b(?:\s*@[A-Za-z0-9_]+)*\s*[:：]?\s*", re.IGNORECASE),
+        re.compile(r"^\s*@[A-Za-z0-9_]+\s*[:：,]?\s*"),
+        re.compile(r"^\s*https?://\S+\s*", re.IGNORECASE),
+    )
+    changed = True
+    while changed and s:
+        changed = False
+        for pat in leading_patterns:
+            ns = pat.sub("", s, count=1)
+            if ns != s:
+                s = ns
+                changed = True
+                break
+
+    cleaned_lines: list[str] = []
+    for ln in s.splitlines():
+        ln = re.sub(r"https?://\S+", " ", ln, flags=re.IGNORECASE)
+        ln = re.sub(r"[ \t]+", " ", ln).strip()
+        if ln:
+            cleaned_lines.append(ln)
+    return "\n".join(cleaned_lines)
+
+
+def soft_truncate_title(text: str) -> str:
+    """按中/英文区分进行确定性软截断：中文 25~30 字（优先换行/句号/逗号），英文 50~60 字符（完整单词边界）。"""
+    cleaned = strip_leading_tweet_noise(text)
+    if not cleaned:
+        return ""
+    lines = [ln for ln in cleaned.splitlines() if ln.strip()]
+    if not lines:
+        return ""
+
+    joined = " ".join(lines)
+    if is_cjk_dominant(joined):
+        if len(lines) > 1 and 8 <= len(lines[0]) <= 30:
+            candidate = lines[0]
+        else:
+            candidate = lines[0] if len(lines[0]) > 30 else joined
+            if len(candidate) > 30:
+                window = candidate[:30]
+                cut = -1
+                for i in range(len(window) - 1, 13, -1):
+                    if window[i] in "。！？；.!?;":
+                        if _is_intra_token_punct(candidate, i):
+                            continue
+                        cut = i
+                        break
+                if cut == -1:
+                    for i in range(len(window) - 1, 14, -1):
+                        if window[i] in "，,、：:":
+                            if _is_intra_token_punct(candidate, i):
+                                continue
+                            cut = i
+                            break
+                if cut != -1:
+                    candidate = window[:cut]
+                else:
+                    target = 28
+                    if (
+                        len(candidate) > target
+                        and (
+                            (
+                                candidate[target - 1].isascii()
+                                and (candidate[target - 1].isalnum() or candidate[target - 1] in ".:")
+                            )
+                            and (
+                                candidate[target].isascii()
+                                and (candidate[target].isalnum() or candidate[target] in ".:")
+                            )
+                        )
+                    ):
+                        sp = candidate[:target].rfind(" ")
+                        candidate = candidate[:sp] if sp >= 18 else candidate[:target]
+                    else:
+                        candidate = candidate[:target]
+        return candidate.rstrip(" .,，。、：:;；!！?？…—-")
+
+    # English / Latin content: 50~60 chars on complete word boundary
+    if len(lines) > 1 and 15 <= len(lines[0]) <= 60:
+        candidate = lines[0]
+    else:
+        candidate = lines[0] if len(lines[0]) > 60 else joined
+        if len(candidate) > 60:
+            if re.match(r"[\s.,;:!?()\[\]\"'—–-]", candidate[60]) and not _is_intra_token_punct(candidate, 60):
+                candidate = candidate[:60]
+            else:
+                sp = candidate[:60].rfind(" ")
+                candidate = candidate[:sp] if sp >= 25 else candidate[:60]
+    return candidate.rstrip(" .,;:!?—–-")
+
+
+def derive_tweet_title(tweet: dict) -> str:
+    """X-Article 保留原作者标题（含 HTML 实体解码）；无标题推文使用确定性软截断标题。"""
+    art = tweet.get("article")
+    if isinstance(art, dict) and (art.get("title") or "").strip():
+        return html_lib.unescape(str(art["title"])).strip()
+    title = soft_truncate_title(tweet.get("text") or "")
+    if title:
+        return title
+    q = tweet.get("quote")
+    if isinstance(q, dict) and q.get("text"):
+        q_title = soft_truncate_title(q["text"])
+        if q_title:
+            return q_title
+    tid = str(tweet.get("tweet_id") or "")
+    return f"X 推文 {tid[-6:]}" if tid else "X 推文"
+
+
+def sanitize_filename(name: str, max_len: int = 64) -> str:
+    name = re.sub(r'[\\/:*?"<>|\r\n#^\[\]]+', " ", name or "")
+    name = re.sub(r"\s+", " ", name).strip(" .")
     if len(name) > max_len:
-        name = name[:max_len].rstrip(" .,，。…")
+        if (
+            not is_cjk_dominant(name)
+            and len(name) > max_len
+            and (not re.match(r"[\s.,;:!?-]", name[max_len]) or _is_intra_token_punct(name, max_len))
+        ):
+            sp = name[:max_len].rfind(" ")
+            name = name[:sp] if sp >= max_len // 2 else name[:max_len]
+        else:
+            name = name[:max_len]
+        name = name.rstrip(" .,，。…-")
     return name or "untitled"
 
 
@@ -126,15 +268,26 @@ def download_all_images(tid: str, urls: list[str], prefix: str = "", start_idx: 
 
 
 def unique_out_path(out_dir: Path, base_stem: str, tid: str) -> Path:
-    out_path = out_dir / f"{base_stem}.md"
-    if out_path.exists():
+    candidates = [
+        out_dir / f"{base_stem}.md",
+        out_dir / f"{base_stem} ({tid[-5:]}).md",
+        out_dir / f"{base_stem} ({tid}).md",
+    ]
+    for path in candidates:
+        if not path.exists():
+            return path
         try:
-            existing = out_path.read_text(encoding="utf-8")
-            if f'tweet_id: "{tid}"' not in existing:
-                out_path = out_dir / f"{base_stem} ({tid[-5:]}).md"
+            existing = path.read_text(encoding="utf-8")
+            if f'tweet_id: "{tid}"' in existing:
+                return path
         except Exception:
-            out_path = out_dir / f"{base_stem} ({tid[-5:]}).md"
-    return out_path
+            pass
+    idx = 2
+    while True:
+        path = out_dir / f"{base_stem} ({tid}-{idx}).md"
+        if not path.exists():
+            return path
+        idx += 1
 
 
 def fetch_fxtwitter_tweet(tweet_id_or_url: str) -> dict | None:
@@ -327,13 +480,12 @@ def write_article(tweet: dict, ai: dict) -> dict | None:
         return None
 
     art_id = art["article_id"]
-    title = html_lib.unescape(art.get("title") or ai.get("title") or "X Article")
+    title = html_lib.unescape((art.get("title") or "").strip()) or derive_tweet_title(tweet) or "X Article"
     published = tweet["published"]
     saved = tweet["saved"]
     author = tweet["author"]
     page_url = tweet["url"]
-    category = ai.get("category", "长文归档")
-    priority = ai.get("priority", 7)
+    category = ai.get("category") or "长文归档"
 
     cover_rel = None
     if art.get("cover_url"):
@@ -356,7 +508,6 @@ def write_article(tweet: dict, ai: dict) -> dict | None:
         f"published: {published}",
         f"saved: {saved}",
         f"category: {yaml_quote(category)}",
-        f"priority: {priority}",
         "read: false",
         "star: false",
         f"has_video: {'true' if has_video else 'false'}",
@@ -377,7 +528,7 @@ def write_article(tweet: dict, ai: dict) -> dict | None:
     parts.append(body_md)
 
     OUT_ARTICLES_DIR.mkdir(parents=True, exist_ok=True)
-    base_stem = f"{published or saved} - {sanitize_filename(title, 48)}"
+    base_stem = f"{published or saved} - {sanitize_filename(title, 64)}"
     out_path = unique_out_path(OUT_ARTICLES_DIR, base_stem, art_id)
     out_path.write_text(f"{frontmatter}\n\n{header}\n" + "\n\n".join(parts) + "\n", encoding="utf-8")
 
@@ -408,9 +559,8 @@ def write_tweet(tweet: dict, ai: dict) -> tuple[Path, list[str]]:
     if linked_art:
         synced_new_ids.append(linked_art["article_id"])
 
-    title = ai.get("title") or (linked_art["title"] if linked_art else sanitize_filename(tweet["text"], 32))
-    category = ai.get("category", "待分类")
-    priority = ai.get("priority", 5)
+    title = linked_art["title"] if linked_art else derive_tweet_title(tweet)
+    category = ai.get("category") or "待分类"
 
     has_video = bool(tweet.get("videos") or (tweet.get("quote") and tweet["quote"].get("videos")))
 
@@ -515,7 +665,6 @@ def write_tweet(tweet: dict, ai: dict) -> tuple[Path, list[str]]:
         f"published: {published}",
         f"saved: {saved}",
         f"category: {yaml_quote(category)}",
-        f"priority: {priority}",
         "read: false",
         "star: false",
         f"has_video: {'true' if has_video else 'false'}",
@@ -528,7 +677,7 @@ def write_tweet(tweet: dict, ai: dict) -> tuple[Path, list[str]]:
     header = f"# {title}\n\n> **作者**：{author} · **发布**：{published} · [查看原帖]({page_url})\n"
 
     OUT_NOTES_DIR.mkdir(parents=True, exist_ok=True)
-    base_stem = f"{published or saved} - {sanitize_filename(title, 48)}"
+    base_stem = f"{published or saved} - {sanitize_filename(title, 64)}"
     out_path = unique_out_path(OUT_NOTES_DIR, base_stem, tid)
     out_path.write_text(f"{frontmatter}\n\n{header}\n" + "\n\n".join(body_parts) + "\n", encoding="utf-8")
     return out_path, synced_new_ids

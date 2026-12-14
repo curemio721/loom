@@ -341,6 +341,30 @@ def parse_tweet_node(
     }
 
 
+NON_TRANSLATION_LANGS = {"", "zh", "und", "zxx", "qme", "qht"}
+
+
+def build_pending_translation_items(fetched_new: list[dict]) -> list[dict]:
+    """仅筛选需要中文意译的非中文推文正文，供 Antigravity Agent 补全 translation。"""
+    items: list[dict] = []
+    for t in fetched_new:
+        lang = (t.get("lang") or "").strip().lower()
+        text = (t.get("text") or "").strip()
+        if not text or lang in NON_TRANSLATION_LANGS:
+            continue
+        items.append(
+            {
+                "id": t["tweet_id"],
+                "author": t["author"],
+                "published": t["published"],
+                "lang": lang,
+                "needs_translation": True,
+                "text": text,
+            }
+        )
+    return items
+
+
 def fetch_likes(max_items: int, full_scan: bool, stop_after_seen: int, stop_on_source: str | None = None):
     cookies = load_cookies()
     registry = load_graphql_registry()
@@ -467,36 +491,12 @@ def fetch_likes(max_items: int, full_scan: bool, stop_after_seen: int, stop_on_s
 
     PENDING_PATH.write_text(json.dumps(fetched_new, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    # 输出精简版供 AI 打标
-    ai_input = []
-    for t in fetched_new:
-        q_preview = ""
-        if t.get("quote"):
-            q_preview = f" [引用 {t['quote']['author']}: {t['quote']['text'][:160]}]"
-        art_preview = ""
-        if t.get("article"):
-            art_preview = f" [长文: {t['article']['title']} | {t['article']['preview'][:160]}]"
-        lang = t.get("lang", "")
-        # 除中文与无文字类型外（含英文、日语、欧语等），全部触发顺手翻译
-        needs_translation = bool(lang and lang not in ("zh", "und", "zxx", "qme", "qht"))
-        ai_input.append(
-            {
-                "id": t["tweet_id"],
-                "is_article": bool(t.get("article") and t["article"].get("full_text")),
-                "author": t["author"],
-                "published": t["published"],
-                "lang": lang,
-                "needs_translation": needs_translation,
-                "title": t["article"]["title"] if t.get("article") else "",
-                "text": (t["text"] if needs_translation else t["text"][:360]) + q_preview + art_preview,
-                "has_video": bool(t["videos"] or (t.get("quote") and t["quote"]["videos"])),
-                "img_count": len(t["images"]),
-            }
-        )
+    # 仅输出待翻译的非中文正文，供 Antigravity Agent 补全 translation
+    ai_input = build_pending_translation_items(fetched_new)
     PENDING_AI_INPUT_PATH.write_text(json.dumps(ai_input, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"\n[DONE] 共扫描 {total_scanned} 条 Likes，发现 {len(fetched_new)} 条新推文。")
     print(f"  原始数据: {PENDING_PATH}")
-    print(f"  AI 打标输入: {PENDING_AI_INPUT_PATH}")
+    print(f"  待翻译队列: {PENDING_AI_INPUT_PATH} ({len(ai_input)} 条非中文正文)")
 
 
 if __name__ == "__main__":
