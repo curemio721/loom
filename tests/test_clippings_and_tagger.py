@@ -464,6 +464,145 @@ class TestMigrateClippingsFrontmatter(unittest.TestCase):
             self.assertEqual(res2["per_dir"]["X"]["removed_orig_callout"], 0)
             self.assertEqual(note.read_text(encoding="utf-8"), cleaned)
 
+    def test_strip_visual_notes_idempotent_and_preserves_rest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "Clippings"
+            for sub in ("X", "Xiaohongshu", "Web", "Others"):
+                (root / sub).mkdir(parents=True)
+
+            note_x = root / "X" / "2026-12-10 - visual.md"
+            note_x_orig = (
+                "---\n"
+                'title: "Visual Note"\n'
+                'url: "https://x.com/a/status/456"\n'
+                "published: 2026-12-10\n"
+                "category: AI-前沿\n"
+                "read: true\n"
+                "star: true\n"
+                "loom_img_enriched: true\n"
+                "---\n\n"
+                "# Visual Note\n\n"
+                "> **作者**：Bob · **发布**：2026-12-10 · [查看原帖](https://x.com/a/status/456)\n\n"
+                "这是中文译文正文，正文里提到 OCR 与视觉解析不应被误删。\n\n"
+                "![[Attachments/x/456/01.webp]]\n\n"
+                '<video src="https://video.twimg.com/v2.mp4" controls></video>\n\n'
+                "> [!quote] 引用推文\n"
+                "> Quoted content stays intact.\n\n"
+                "> [!abstract]- Loom 视觉解析（共 2 张干货图）\n"
+                "> - **图 1（`01.webp`）**：架构图解析。\n"
+                "> - **图 2（`02.webp`）**：性能对比图。\n"
+            )
+            note_x.write_text(note_x_orig, encoding="utf-8")
+
+            note_xhs = root / "Xiaohongshu" / "2026-12-11 - ocr.md"
+            note_xhs.write_text(
+                "---\r\n"
+                'title: "OCR Note"\r\n'
+                'url: "https://www.xiaohongshu.com/explore/abc"\r\n'
+                "read: false\r\n"
+                "star: false\r\n"
+                "loom_img_enriched: true\r\n"
+                "---\r\n\r\n"
+                "正文第一段。\r\n\r\n"
+                "> [!abstract]- 图片 OCR 文本\r\n"
+                "> OCR line 1\r\n"
+                "> OCR line 2\r\n\r\n"
+                "正文第二段保留。\r\n\r\n"
+                "> [!note]- 图片 OCR 文本\r\n"
+                "> Legacy note OCR line\r\n",
+                encoding="utf-8",
+            )
+
+            note_web = root / "Web" / "2026-12-12 - fm-only.md"
+            note_web.write_text(
+                "---\n"
+                'title: "Enriched No Callout"\n'
+                'url: "https://example.com/article"\n'
+                "read: false\n"
+                "star: false\n"
+                "loom_img_enriched: true\n"
+                "---\n\n"
+                "普通网页剪藏正文。\n",
+                encoding="utf-8",
+            )
+
+            note_others = root / "Others" / "2026-12-13 - clean.md"
+            note_others_orig = (
+                "---\n"
+                'title: "Already Clean"\n'
+                'url: "https://mp.weixin.qq.com/s/xyz"\n'
+                "read: true\n"
+                "star: false\n"
+                "---\n\n"
+                "无需修改的公众号笔记。\n"
+            )
+            note_others.write_text(note_others_orig, encoding="utf-8")
+
+            # Default mode (strip_visual_notes=False) must NOT remove visual callouts or loom_img_enriched
+            res_default = migrator.migrate_directory(root, dry_run=False, samples=0)
+            self.assertEqual(res_default["per_dir"]["X"]["changed"], 0)
+            self.assertEqual(res_default["per_dir"]["Xiaohongshu"]["changed"], 0)
+            self.assertEqual(res_default["per_dir"]["Web"]["changed"], 0)
+            self.assertEqual(note_x.read_text(encoding="utf-8"), note_x_orig)
+
+            # Dry-run with strip_visual_notes=True reports hits without mutating files
+            res_dry = migrator.migrate_directory(root, dry_run=True, samples=1, strip_visual_notes=True)
+            self.assertEqual(res_dry["per_dir"]["X"]["changed"], 1)
+            self.assertEqual(res_dry["per_dir"]["X"]["removed_visual_callout"], 1)
+            self.assertEqual(res_dry["per_dir"]["X"]["removed_loom_img_enriched"], 1)
+            self.assertEqual(res_dry["per_dir"]["Xiaohongshu"]["removed_visual_callout"], 1)
+            self.assertEqual(res_dry["per_dir"]["Xiaohongshu"]["removed_loom_img_enriched"], 1)
+            self.assertEqual(res_dry["per_dir"]["Web"]["removed_visual_callout"], 0)
+            self.assertEqual(res_dry["per_dir"]["Web"]["removed_loom_img_enriched"], 1)
+            self.assertEqual(res_dry["per_dir"]["Others"]["changed"], 0)
+            self.assertEqual(note_x.read_text(encoding="utf-8"), note_x_orig)
+
+            # Apply with strip_visual_notes=True
+            res_apply = migrator.migrate_directory(root, dry_run=False, samples=0, strip_visual_notes=True)
+            self.assertEqual(res_apply["per_dir"]["X"]["changed"], 1)
+            self.assertEqual(res_apply["per_dir"]["Xiaohongshu"]["changed"], 1)
+            self.assertEqual(res_apply["per_dir"]["Web"]["changed"], 1)
+            self.assertEqual(res_apply["per_dir"]["Others"]["changed"], 0)
+
+            x_after = note_x.read_text(encoding="utf-8")
+            self.assertNotIn("Loom 视觉解析", x_after)
+            self.assertNotIn("loom_img_enriched", x_after)
+            self.assertNotIn("架构图解析", x_after)
+            self.assertIn("read: true\n", x_after)
+            self.assertIn("star: true\n", x_after)
+            self.assertIn("category: AI-前沿\n", x_after)
+            self.assertIn("published: 2026-12-10\n", x_after)
+            self.assertIn('url: "https://x.com/a/status/456"\n', x_after)
+            self.assertIn("这是中文译文正文，正文里提到 OCR 与视觉解析不应被误删。", x_after)
+            self.assertIn("![[Attachments/x/456/01.webp]]", x_after)
+            self.assertIn('<video src="https://video.twimg.com/v2.mp4" controls></video>', x_after)
+            self.assertIn("> [!quote] 引用推文\n> Quoted content stays intact.", x_after)
+
+            xhs_after_bytes = note_xhs.read_bytes()
+            xhs_after = xhs_after_bytes.decode("utf-8")
+            self.assertIn("\r\n", xhs_after)
+            self.assertNotIn("图片 OCR 文本", xhs_after)
+            self.assertNotIn("OCR line 1", xhs_after)
+            self.assertNotIn("Legacy note OCR line", xhs_after)
+            self.assertNotIn("loom_img_enriched", xhs_after)
+            self.assertIn("正文第一段。\r\n\r\n正文第二段保留。\r\n", xhs_after)
+
+            web_after = note_web.read_text(encoding="utf-8")
+            self.assertNotIn("loom_img_enriched", web_after)
+            self.assertIn("普通网页剪藏正文。\n", web_after)
+
+            self.assertEqual(note_others.read_text(encoding="utf-8"), note_others_orig)
+
+            # Second run must be 100% idempotent
+            res_idem = migrator.migrate_directory(root, dry_run=False, samples=0, strip_visual_notes=True)
+            for sub in ("X", "Xiaohongshu", "Web", "Others"):
+                self.assertEqual(res_idem["per_dir"][sub]["changed"], 0)
+                self.assertEqual(res_idem["per_dir"][sub]["removed_visual_callout"], 0)
+                self.assertEqual(res_idem["per_dir"][sub]["removed_loom_img_enriched"], 0)
+            self.assertEqual(note_x.read_text(encoding="utf-8"), x_after)
+            self.assertEqual(note_xhs.read_bytes(), xhs_after_bytes)
+            self.assertEqual(note_web.read_text(encoding="utf-8"), web_after)
+
 
 class TestLoomEnrichImagesStarOnly(unittest.TestCase):
     def test_no_flash_lite_api_in_module(self) -> None:
