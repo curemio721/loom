@@ -630,23 +630,6 @@ def write_tweet(tweet: dict, ai: dict) -> tuple[Path, list[str]]:
             qlines.append(f"> [查看引用原推]({q['url']})")
         body_parts.append("\n".join(qlines))
 
-    # 若有非中文译文，在末尾附加 Obsidian 原生折叠 Callout（Live Preview & Reading View 均完美折叠，且转义标题避免污染大纲）
-    if translation and orig_text:
-        lang_code = tweet.get("lang") or "原文"
-        lang_names = {"en": "英文", "ja": "日语", "es": "西班牙语", "fr": "法语", "de": "德语", "pt": "葡萄牙语", "ko": "韩语"}
-        lang_label = lang_names.get(lang_code, lang_code)
-        orig_lines = []
-        in_fence = False
-        for ln in orig_text.splitlines():
-            stripped = ln.strip()
-            if stripped.startswith("```"):
-                in_fence = not in_fence
-            s = re.sub(r"^>\s*\[![^\]]+\]-?\s*", "【引用】", ln.rstrip())
-            if not in_fence:
-                s = re.sub(r"^(#{1,6})\s+", r"\\\1 ", s)
-            orig_lines.append(f"> {s}" if s.strip() else ">")
-        body_parts.append(f"> [!note]- 查看原文（{lang_label}）\n" + "\n".join(orig_lines))
-
     # 提取封面图用于 Bases Cards 视图（优先本地图片，其次长文封面，其次视频缩略图）
     cover_val = ""
     if main_imgs:

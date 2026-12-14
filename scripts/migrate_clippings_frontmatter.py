@@ -7,6 +7,7 @@ Normalizes all `.md` files under Clippings/ (X/, Xiaohongshu/, Others/, etc.):
   - Replaces `status: unread` / `status: read` with boolean `read: false` / `read: true` (adds `read: false` if missing).
   - Removes `summary` from frontmatter.
   - Safely strips auto-generated `<br>**AI 摘要**：...` suffix from the `> **作者**：... [查看原帖](...)` header line.
+  - Idempotently strips legacy `> [!note]- 查看原文（...）` collapsed original-text callout blocks while preserving all other content.
 
 Usage:
   python3 scripts/migrate_clippings_frontmatter.py --dry-run
@@ -29,6 +30,61 @@ _HEADER_AI_SUMMARY_RE = re.compile(
     r"^(>\s*\*\*作者\*\*：[^\n]*?\[查看原帖\]\([^)]+\))<br>\*\*AI 摘要\*\*：[^\n]*$",
     re.MULTILINE,
 )
+
+_ORIG_CALLOUT_START_RE = re.compile(
+    r"^>\s*\[!note\]-?\s*查看原文(?:\s*$|（[^）]*）\s*$|\([^)]*\)\s*$)"
+)
+_ANY_CALLOUT_START_RE = re.compile(r"^>\s*\[!")
+
+
+def strip_original_text_callouts(body: str) -> tuple[str, int]:
+    """
+    Idempotently remove `> [!note]- 查看原文（...）` collapsed callout blocks
+    without disturbing surrounding content (e.g. `> [!quote]`, `<video>`, or
+    `> [!abstract]- Loom 视觉解析`).
+    """
+    if "查看原文" not in body:
+        return body, 0
+
+    lines = body.split("\n")
+    out: list[str] = []
+    removed = 0
+    i = 0
+    n = len(lines)
+
+    while i < n:
+        if _ORIG_CALLOUT_START_RE.match(lines[i]):
+            removed += 1
+            j = i + 1
+            while j < n and lines[j].startswith(">") and not _ANY_CALLOUT_START_RE.match(lines[j]):
+                j += 1
+
+            k = j
+            while k < n and lines[k].strip() == "":
+                k += 1
+
+            if k >= n:
+                while out and out[-1].strip() == "":
+                    out.pop()
+                i = n
+            else:
+                if out and any(ln.strip() for ln in out):
+                    while out and out[-1].strip() == "":
+                        out.pop()
+                    out.append("")
+                i = k
+        else:
+            out.append(lines[i])
+            i += 1
+
+    if removed == 0:
+        return body, 0
+
+    had_trailing_nl = body.endswith("\n")
+    result = "\n".join(out)
+    if had_trailing_nl and not result.endswith("\n"):
+        result += "\n"
+    return result, removed
 
 
 def _parse_bool_str(val: str) -> bool | None:
@@ -101,6 +157,7 @@ def migrate_note_text(raw: str, fallback_title: str = "Untitled") -> tuple[str, 
         "added_read": False,
         "added_star": False,
         "cleaned_header_summary": False,
+        "removed_orig_callout": False,
     }
 
     if norm.startswith("---\n"):
@@ -183,6 +240,9 @@ def migrate_note_text(raw: str, fallback_title: str = "Untitled") -> tuple[str, 
             new_rest, n_sub = _HEADER_AI_SUMMARY_RE.subn(r"\1", rest)
             if n_sub > 0:
                 info["cleaned_header_summary"] = True
+            new_rest, n_orig = strip_original_text_callouts(new_rest)
+            if n_orig > 0:
+                info["removed_orig_callout"] = True
 
             new_norm = "---\n" + "\n".join(new_fm_lines) + "\n---" + new_rest
         else:
@@ -190,6 +250,9 @@ def migrate_note_text(raw: str, fallback_title: str = "Untitled") -> tuple[str, 
             new_rest, n_sub = _HEADER_AI_SUMMARY_RE.subn(r"\1", norm)
             if n_sub > 0:
                 info["cleaned_header_summary"] = True
+            new_rest, n_orig = strip_original_text_callouts(new_rest)
+            if n_orig > 0:
+                info["removed_orig_callout"] = True
             info["added_fm"] = True
             info["added_read"] = True
             info["added_star"] = True
@@ -198,6 +261,9 @@ def migrate_note_text(raw: str, fallback_title: str = "Untitled") -> tuple[str, 
         new_rest, n_sub = _HEADER_AI_SUMMARY_RE.subn(r"\1", norm)
         if n_sub > 0:
             info["cleaned_header_summary"] = True
+        new_rest, n_orig = strip_original_text_callouts(new_rest)
+        if n_orig > 0:
+            info["removed_orig_callout"] = True
         info["added_fm"] = True
         info["added_read"] = True
         info["added_star"] = True
@@ -227,6 +293,7 @@ def migrate_directory(
             "added_star": 0,
             "added_fm": 0,
             "cleaned_header_summary": 0,
+            "removed_orig_callout": 0,
         }
     )
     sample_diffs: dict[str, list[tuple[str, str]]] = defaultdict(list)
@@ -255,14 +322,15 @@ def migrate_directory(
                 "added_star",
                 "added_fm",
                 "cleaned_header_summary",
+                "removed_orig_callout",
             ):
                 if info[k]:
                     bucket[k] += 1
             if len(sample_diffs[subdir]) < samples:
                 diff = "\n".join(
                     difflib.unified_diff(
-                        raw.splitlines()[:35],
-                        new_text.splitlines()[:35],
+                        raw.splitlines(),
+                        new_text.splitlines(),
                         fromfile=f"a/{rel.as_posix()}",
                         tofile=f"b/{rel.as_posix()}",
                         lineterm="",
@@ -297,7 +365,8 @@ def main() -> None:
         print(
             f"  [{subdir}] total={st['total']} changed={st['changed']} unchanged={st['unchanged']} "
             f"(status->read={st['converted_status']}, +star={st['added_star']}, "
-            f"-summary={st['removed_summary']}, -header_ai={st['cleaned_header_summary']}, +fm={st['added_fm']})"
+            f"-summary={st['removed_summary']}, -header_ai={st['cleaned_header_summary']}, "
+            f"-orig_callout={st['removed_orig_callout']}, +fm={st['added_fm']})"
         )
     if args.samples > 0:
         for subdir, diffs in res["sample_diffs"].items():

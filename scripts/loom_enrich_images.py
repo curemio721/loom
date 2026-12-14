@@ -2,61 +2,121 @@
 """
 Loom Multimodal Image Enrichment Pipeline (`loom_enrich_images.py`).
 
-Two-stage multimodal pipeline for Obsidian `Clippings/`:
-  Stage 1 (Local Filter):
-    - Filters local images by file existence, supported image extension,
-      non-empty file size, and minimum pixel dimensions (no `gemini-decision-1` calls).
-  Stage 2 (`gemini-flash-lite-latest`):
-    - For kept images, extracts concise structured text/OCR/diagram insights
-      (preserving English terms, code, formulas, numbers) and appends them as a
-      collapsed Obsidian Callout at the bottom of the note:
-        `> [!abstract]- Loom 视觉解析（共 N 张干货图）`
-    - Marks `loom_img_enriched: true` in frontmatter so notes are never re-processed.
-  Stage 3 (`loom-rag` incremental sync):
-    - Automatically re-chunks & re-indexes enriched notes into both
-      `gemini-embedding-2` vector index and SQLite FTS5 keyword index.
+Zero-API, two-stage workflow designed for Antigravity Agent (Ultra quota):
+  - Scope is strictly limited to Obsidian `Clippings/` notes promoted into Loom RAG
+    (`star: true`, or legacy `loom_rag`/`loom`/`in_loom: true` / `#loom` tags).
+    Unstarred / unpromoted Obsidian notes are always skipped.
+  - Filters local images by file existence, supported extension, non-empty size,
+    and minimum pixel dimensions (`--min-side`, default 64px).
+  - Completely removes all external Vision/Decision API calls (no `gemini-decision-1`,
+    no `gemini-flash-lite-latest`).
 
-Usage:
-  /Users/shen/Projects/loom/loom-rag/.venv/bin/python /Users/shen/Projects/loom/scripts/loom_enrich_images.py [--limit N] [--workers 6] [--min-side 64] [--no-sync]
+Stage 1 — Export pending promoted notes & valid local image paths:
+  python3 scripts/loom_enrich_images.py --export-pending /tmp/loom_pending_images.json [--limit N] [--min-side 64]
+
+Stage 2 — Apply Agent-transcribed visual notes back to Obsidian & sync Loom RAG:
+  python3 scripts/loom_enrich_images.py --apply-json /tmp/loom_visual_results.json [--no-sync]
+
+Input JSON formats accepted by `--apply-json`:
+  1. List of objects:
+     [
+       {
+         "note_path": "/abs/path/to/note.md",
+         "visual_lines": ["- **图 1（`01.png`）**：..."],
+         "kept_count": 1
+       }
+     ]
+  2. Dict with `"items"` list, or mapping `{ "<note_path>": { "visual_lines": [...], "kept_count": N } }`
+     or `{ "<note_path>": ["line 1", ...] }`.
+  Passing an empty `visual_lines` list still marks `loom_img_enriched: true` so the note
+  is not re-exported when all images are decorative.
 """
 from __future__ import annotations
 
 import argparse
-import base64
 import json
 import re
 import sys
-import threading
-import time
-import urllib.error
-import urllib.request
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import pymupdf
+import yaml
 
 LOOM_REPO = Path(__file__).resolve().parent.parent
 RAG_DIR = LOOM_REPO / "loom-rag"
-CONFIG_PATH = Path.home() / ".config/loom/config.json"
 VAULT_ROOT = Path("/Users/shen/Library/Mobile Documents/iCloud~md~obsidian/Documents/markdown")
 CLIPPINGS_ROOT = VAULT_ROOT / "Clippings"
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic"}
-
-VISION_MODEL = "gemini-flash-lite-latest"
 MIN_IMAGE_SIDE = 64
 MIN_IMAGE_BYTES = 1
 
-# Pricing (USD per 1M tokens, paid tier)
-PRICE_FLASH_LITE_IN = 0.10
-PRICE_FLASH_LITE_OUT = 0.40
-USD_TO_CNY = 7.25
+
+def _parse_bool_flag(val: Any) -> bool | None:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, (int, float)):
+        return bool(val)
+    if isinstance(val, str):
+        norm = val.strip().lower()
+        if norm in ("true", "yes", "1", "on"):
+            return True
+        if norm in ("false", "no", "0", "off", ""):
+            return False
+    return None
 
 
-def load_config() -> dict[str, Any]:
-    if CONFIG_PATH.exists():
-        return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    return {}
+def parse_frontmatter(raw: str) -> tuple[dict[str, Any], str]:
+    """Parse YAML frontmatter and return (meta_dict, body)."""
+    if raw.startswith("---\n"):
+        end_idx = raw.find("\n---", 4)
+        if end_idx != -1:
+            fm_text = raw[4:end_idx]
+            body = raw[end_idx + 4 :]
+            try:
+                loaded = yaml.safe_load(fm_text)
+                if isinstance(loaded, dict):
+                    return loaded, body
+            except Exception:
+                return {}, body
+    return {}, raw
+
+
+def is_note_promoted(meta: dict[str, Any]) -> bool:
+    """
+    Match `loom-rag/rag_engine.py::is_clipping_promoted` admission rules:
+      - Primary switch: `star: true` promotes the note.
+      - Backward-compatible explicit flags: `loom_rag`, `loom`, `in_loom`
+        (`loom_rag: false` opts out even if tagged).
+      - Otherwise, `tags` containing `loom`, `loom/*`, or `loom-rag` promotes the note.
+    """
+    if "star" in meta and meta["star"] is not None:
+        if _parse_bool_flag(meta["star"]) is True:
+            return True
+
+    for key in ("loom_rag", "loom", "in_loom"):
+        if key in meta and meta[key] is not None:
+            parsed = _parse_bool_flag(meta[key])
+            if parsed is not None:
+                return parsed
+
+    tags_val = meta.get("tags")
+    if not tags_val:
+        return False
+
+    if isinstance(tags_val, list):
+        raw_tags = [str(t) for t in tags_val if t is not None]
+    elif isinstance(tags_val, str):
+        raw_tags = [t for t in re.split(r"[,\s]+", tags_val) if t]
+    else:
+        raw_tags = [str(tags_val)]
+
+    for tag in raw_tags:
+        norm_tag = tag.strip().lstrip("#").lower()
+        if norm_tag in ("loom", "loom-rag") or norm_tag.startswith("loom/"):
+            return True
+    return False
 
 
 def build_image_index(vault: Path) -> dict[str, Path]:
@@ -92,54 +152,6 @@ def resolve_image_path(ref: str, md_path: Path, vault: Path, img_idx: dict[str, 
         if cand is not None and cand.exists() and cand.is_file():
             return cand
     return None
-
-
-def render_jpeg_b64(img_path: Path, max_side: int = 512, quality: int = 75) -> str | None:
-    """Decode and resize any image to compact RGB JPEG base64 via PyMuPDF."""
-    try:
-        doc = pymupdf.open(str(img_path))
-        if len(doc) == 0:
-            doc.close()
-            return None
-        page = doc[0]
-        rect = page.rect
-        longest = max(rect.width, rect.height, 1.0)
-        scale = min(1.0, max_side / longest)
-        pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
-        jpg_bytes = pix.tobytes("jpeg", jpg_quality=quality)
-        doc.close()
-        return base64.b64encode(jpg_bytes).decode("ascii")
-    except Exception:
-        # Fallback: send raw bytes if already small JPEG/PNG
-        try:
-            raw = img_path.read_bytes()
-            if len(raw) <= 2_000_000:
-                return base64.b64encode(raw).decode("ascii")
-        except Exception:
-            pass
-        return None
-
-
-def http_post_json(url: str, payload: dict[str, Any], headers: dict[str, str], timeout: int = 60) -> dict[str, Any]:
-    body = json.dumps(payload).encode("utf-8")
-    last_err: Exception | None = None
-    for attempt in range(6):
-        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except urllib.error.HTTPError as e:
-            last_err = e
-            err_txt = e.read().decode("utf-8", errors="ignore")
-            if e.code in (429, 500, 502, 503, 504):
-                wait_s = min(45, 2.5 * (attempt + 1))
-                time.sleep(wait_s)
-                continue
-            raise RuntimeError(f"HTTP {e.code}: {err_txt[:300]}") from e
-        except Exception as e:
-            last_err = e
-            time.sleep(min(20, 2 ** attempt))
-    raise last_err or RuntimeError("HTTP request failed")
 
 
 def get_image_dimensions(img_path: Path) -> tuple[int, int] | None:
@@ -186,116 +198,27 @@ def filter_images_local(
     return kept
 
 
-def extract_visual_notes_flash(
-    title: str,
-    kept_images: list[tuple[str, Path, float]],
-    api_key: str,
-    model: str = VISION_MODEL,
-) -> tuple[list[str], int, int]:
-    """Use Gemini Flash Lite to extract concise, searchable text & diagram要点 from kept images."""
-    all_lines: list[str] = []
-    in_tokens = 0
-    out_tokens = 0
-    batch_size = 6
-
-    for start in range(0, len(kept_images), batch_size):
-        batch = kept_images[start : start + batch_size]
-        parts: list[dict[str, Any]] = [
-            {
-                "text": (
-                    f"笔记标题：{title}\n"
-                    "你是个人知识库（Loom）的视觉信息提取器。请逐张提取下面图片中的核心干货信息（OCR关键文字、架构/流程逻辑、代码片段、公式、数据指标、对比结论），"
-                    "用于后续全文搜索与 AI 检索。\n"
-                    "要求：\n"
-                    "1. 严格按以下 Markdown 列表格式输出，每张图 1 条（不输出开场白或总结）：\n"
-                    "   - **图 {序号}（`{文件名}`）**：{精炼要点，40~160字；保留英文专有名词、模型名、代码标识符、关键数字}\n"
-                    "2. 如果某张图实测几乎没有可读干货信息，直接跳过不输出。"
-                )
-            }
-        ]
-        valid_cnt = 0
-        for offset, (_, path, _) in enumerate(batch, 1):
-            img_no = start + offset
-            b64 = render_jpeg_b64(path, max_side=1280, quality=82)
-            if not b64:
-                continue
-            parts.append({"text": f"图 {img_no}（文件名：`{path.name}`）："})
-            parts.append({"inlineData": {"mimeType": "image/jpeg", "data": b64}})
-            valid_cnt += 1
-
-        if valid_cnt == 0:
-            continue
-
-        res = http_post_json(
-            f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}",
-            {
-                "contents": [{"parts": parts}],
-                "generationConfig": {"temperature": 0.1, "maxOutputTokens": 1400},
-            },
-            {"Content-Type": "application/json"},
-            timeout=90,
-        )
-        usage = res.get("usageMetadata", {})
-        in_tokens += int(usage.get("promptTokenCount", 0))
-        out_tokens += int(usage.get("candidatesTokenCount", 0))
-
-        cands = res.get("candidates") or []
-        if cands:
-            txt = "".join(p.get("text", "") for p in cands[0].get("content", {}).get("parts", [])).strip()
-            for ln in txt.splitlines():
-                s = ln.strip()
-                if s and not s.startswith("```"):
-                    all_lines.append(s)
-
-    return all_lines, in_tokens, out_tokens
-
-
-def update_markdown_with_enrichment(md_path: Path, visual_lines: list[str], kept_count: int) -> None:
-    """Safely mark `loom_img_enriched: true` in frontmatter and append collapsed Callout."""
+def extract_note_images(
+    md_path: Path, vault: Path, img_idx: dict[str, Path]
+) -> tuple[str, bool, bool, list[tuple[str, Path]]]:
+    """
+    Inspect a single markdown note.
+    Returns `(title, is_promoted, already_enriched, resolved_images)`.
+    Unpromoted notes return `(title, False, False, [])` immediately.
+    """
     raw = md_path.read_text(encoding="utf-8", errors="ignore")
+    meta, body = parse_frontmatter(raw)
+    title = str(meta.get("title") or md_path.stem).strip()
 
-    # 1. Mark frontmatter surgically without reformatting existing YAML
-    if raw.startswith("---\n"):
-        end_idx = raw.find("\n---", 4)
-        if end_idx != -1:
-            fm = raw[:end_idx]
-            if "loom_img_enriched:" not in fm:
-                raw = fm + "\nloom_img_enriched: true" + raw[end_idx:]
-    else:
-        raw = "---\nloom_img_enriched: true\n---\n\n" + raw
+    if not is_note_promoted(meta):
+        return title, False, False, []
 
-    # 2. Append collapsed Obsidian Callout if visual notes were extracted
-    if visual_lines and "> [!abstract]- Loom 视觉解析" not in raw:
-        callout_lines = [f"> [!abstract]- Loom 视觉解析（共 {kept_count} 张干货图）"]
-        for ln in visual_lines:
-            callout_lines.append(f"> {ln}")
-        raw = raw.rstrip() + "\n\n" + "\n".join(callout_lines) + "\n"
-
-    md_path.write_text(raw, encoding="utf-8")
-
-
-def extract_note_images(md_path: Path, vault: Path, img_idx: dict[str, Path]) -> tuple[str, bool, list[tuple[str, Path]]]:
-    raw = md_path.read_text(encoding="utf-8", errors="ignore")
-    title = md_path.stem
-    already = False
-    body = raw
-
-    if raw.startswith("---\n"):
-        end_idx = raw.find("\n---", 4)
-        if end_idx != -1:
-            fm = raw[4:end_idx]
-            body = raw[end_idx + 4 :]
-            if re.search(r"^\s*loom_img_enriched:\s*true\s*$", fm, re.M):
-                already = True
-            tm = re.search(r'^\s*title:\s*["\']?(.+?)["\']?\s*$', fm, re.M)
-            if tm:
-                title = tm.group(1).strip()
-
+    already = _parse_bool_flag(meta.get("loom_img_enriched")) is True
     if "> [!abstract]- Loom 视觉解析" in body:
         already = True
 
     if already:
-        return title, True, []
+        return title, True, True, []
 
     wikilinks = re.findall(r"!\[\[([^\]|#]+)", body)
     mdlinks = re.findall(r"!\[[^\]]*\]\(([^)]+)\)", body)
@@ -307,144 +230,311 @@ def extract_note_images(md_path: Path, vault: Path, img_idx: dict[str, Path]) ->
             seen.add(p)
             resolved.append((ref.strip(), p))
 
-    return title, False, resolved
+    return title, True, False, resolved
+
+
+def scan_pending_notes(
+    clippings_root: Path = CLIPPINGS_ROOT,
+    vault_root: Path = VAULT_ROOT,
+    limit: int = 0,
+    min_side: int = MIN_IMAGE_SIDE,
+) -> dict[str, Any]:
+    """Scan `clippings_root` for promoted (`star: true` / `#loom`) notes with valid unenriched local images."""
+    img_idx = build_image_index(vault_root)
+    pending: list[dict[str, Any]] = []
+    skipped_unpromoted = 0
+    skipped_already = 0
+    skipped_no_images = 0
+
+    all_mds = sorted(
+        p
+        for p in clippings_root.rglob("*.md")
+        if not any(part.startswith(".") for part in p.relative_to(clippings_root).parts)
+    )
+
+    for md in all_mds:
+        title, promoted, already, imgs = extract_note_images(md, vault_root, img_idx)
+        if not promoted:
+            skipped_unpromoted += 1
+            continue
+        if already:
+            skipped_already += 1
+            continue
+
+        valid_imgs = [(ref, p) for ref, p, _ in filter_images_local(imgs, min_side=min_side)] if min_side > 0 else imgs
+        if not valid_imgs:
+            skipped_no_images += 1
+            continue
+
+        try:
+            rel_path = md.relative_to(vault_root).as_posix()
+        except ValueError:
+            rel_path = md.name
+
+        pending.append(
+            {
+                "note_path": str(md),
+                "rel_path": rel_path,
+                "title": title,
+                "images": [
+                    {
+                        "ref": ref,
+                        "path": str(img_path),
+                        "filename": img_path.name,
+                    }
+                    for ref, img_path in valid_imgs
+                ],
+            }
+        )
+        if limit > 0 and len(pending) >= limit:
+            break
+
+    return {
+        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "vault_root": str(vault_root),
+        "clippings_root": str(clippings_root),
+        "total_scanned": len(all_mds),
+        "skipped_unpromoted": skipped_unpromoted,
+        "skipped_already": skipped_already,
+        "skipped_no_images": skipped_no_images,
+        "pending_count": len(pending),
+        "pending_images": sum(len(item["images"]) for item in pending),
+        "pending": pending,
+    }
+
+
+def export_pending_json(
+    out_path: Path,
+    clippings_root: Path = CLIPPINGS_ROOT,
+    vault_root: Path = VAULT_ROOT,
+    limit: int = 0,
+    min_side: int = MIN_IMAGE_SIDE,
+) -> dict[str, Any]:
+    """Export pending promoted notes & valid local image paths to JSON for Agent visual parsing."""
+    payload = scan_pending_notes(
+        clippings_root=clippings_root,
+        vault_root=vault_root,
+        limit=limit,
+        min_side=min_side,
+    )
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return payload
+
+
+def update_markdown_with_enrichment(md_path: Path, visual_lines: list[str], kept_count: int) -> bool:
+    """Safely mark `loom_img_enriched: true` in frontmatter and append collapsed Callout."""
+    raw = md_path.read_text(encoding="utf-8", errors="ignore")
+    original = raw
+
+    # 1. Mark frontmatter surgically without reformatting existing YAML
+    if raw.startswith("---\n"):
+        end_idx = raw.find("\n---", 4)
+        if end_idx != -1:
+            fm = raw[:end_idx]
+            if not re.search(r"^\s*loom_img_enriched\s*:", fm, re.M):
+                raw = fm + "\nloom_img_enriched: true" + raw[end_idx:]
+            else:
+                raw = re.sub(
+                    r"^(\s*loom_img_enriched\s*:\s*).*$",
+                    r"\1true",
+                    fm,
+                    flags=re.M,
+                ) + raw[end_idx:]
+    else:
+        raw = "---\nloom_img_enriched: true\n---\n\n" + raw
+
+    # 2. Append collapsed Obsidian Callout if visual notes were extracted
+    cleaned_lines = [ln.strip() for ln in visual_lines if isinstance(ln, str) and ln.strip()]
+    if cleaned_lines and "> [!abstract]- Loom 视觉解析" not in raw:
+        count = kept_count if kept_count > 0 else len(cleaned_lines)
+        callout_lines = [f"> [!abstract]- Loom 视觉解析（共 {count} 张干货图）"]
+        for ln in cleaned_lines:
+            callout_lines.append(f"> {ln}")
+        raw = raw.rstrip() + "\n\n" + "\n".join(callout_lines) + "\n"
+
+    if raw != original:
+        md_path.write_text(raw, encoding="utf-8")
+        return True
+    return False
+
+
+def _normalize_apply_entries(data: Any, vault_root: Path) -> list[dict[str, Any]]:
+    entries: list[dict[str, Any]] = []
+    if isinstance(data, list):
+        raw_items = data
+    elif isinstance(data, dict) and isinstance(data.get("items"), list):
+        raw_items = data["items"]
+    elif isinstance(data, dict):
+        raw_items = []
+        for k, v in data.items():
+            if isinstance(v, list):
+                raw_items.append({"note_path": k, "visual_lines": v})
+            elif isinstance(v, dict):
+                item = dict(v)
+                item.setdefault("note_path", k)
+                raw_items.append(item)
+    else:
+        raise ValueError("Unsupported apply JSON format: expected list or dict")
+
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        raw_path = item.get("note_path") or item.get("path")
+        rel_path = item.get("rel_path")
+        if raw_path:
+            md_path = Path(str(raw_path)).expanduser()
+        elif rel_path:
+            md_path = vault_root / str(rel_path)
+        else:
+            continue
+        visual_lines = item.get("visual_lines") or item.get("lines") or []
+        if isinstance(visual_lines, str):
+            visual_lines = [ln for ln in visual_lines.splitlines() if ln.strip()]
+        kept_count = item.get("kept_count")
+        if not isinstance(kept_count, int):
+            kept_count = len([ln for ln in visual_lines if isinstance(ln, str) and ln.strip()])
+        entries.append(
+            {
+                "md_path": md_path,
+                "visual_lines": list(visual_lines),
+                "kept_count": kept_count,
+            }
+        )
+    return entries
+
+
+def apply_enrichment_json(
+    json_path: Path,
+    vault_root: Path = VAULT_ROOT,
+    sync_rag: bool = True,
+) -> dict[str, Any]:
+    """Apply Agent-generated visual enrichment JSON back to promoted Obsidian notes."""
+    data = json.loads(json_path.read_text(encoding="utf-8"))
+    entries = _normalize_apply_entries(data, vault_root)
+
+    stats: dict[str, Any] = {
+        "total_items": len(entries),
+        "notes_updated": 0,
+        "notes_enriched_with_callout": 0,
+        "notes_marked_empty": 0,
+        "skipped_missing": 0,
+        "skipped_unpromoted": 0,
+        "rag": None,
+    }
+
+    for entry in entries:
+        md_path: Path = entry["md_path"]
+        if not md_path.exists():
+            stats["skipped_missing"] += 1
+            print(f"  [WARN] Note not found, skipping: {md_path}")
+            continue
+
+        raw = md_path.read_text(encoding="utf-8", errors="ignore")
+        meta, _ = parse_frontmatter(raw)
+        if not is_note_promoted(meta):
+            stats["skipped_unpromoted"] += 1
+            print(f"  [SKIP] Note is not promoted (star: true / #loom): {md_path.name}")
+            continue
+
+        visual_lines = [ln.strip() for ln in entry["visual_lines"] if isinstance(ln, str) and ln.strip()]
+        changed = update_markdown_with_enrichment(md_path, visual_lines, entry["kept_count"])
+        if changed:
+            stats["notes_updated"] += 1
+            if visual_lines:
+                stats["notes_enriched_with_callout"] += 1
+            else:
+                stats["notes_marked_empty"] += 1
+
+    if sync_rag and stats["notes_enriched_with_callout"] > 0:
+        print("=== Running Incremental Loom RAG Sync ===")
+        if str(RAG_DIR) not in sys.path:
+            sys.path.insert(0, str(RAG_DIR))
+        from rag_engine import ObsidianRAG
+
+        rag = ObsidianRAG()
+        rag_res = rag.sync(force=False)
+        stats["rag"] = rag_res
+        print(
+            f"  [RAG] docs={rag_res['total_docs']} | chunks={rag_res['total_chunks']} | "
+            f"updated={rag_res['updated']} | new_chunks={rag_res['new_chunks_embedded']} ({rag_res['elapsed_sec']}s)"
+        )
+
+    return stats
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Loom multimodal image local-filter + enrichment pipeline")
-    parser.add_argument("--limit", type=int, default=0, help="Max number of notes to process (0 = all)")
-    parser.add_argument("--workers", type=int, default=6, help="Concurrent worker threads (default: 6)")
+    parser = argparse.ArgumentParser(
+        description="Loom star-only two-stage image enrichment (for Antigravity Agent, zero Vision API)"
+    )
+    parser.add_argument(
+        "--export-pending",
+        type=Path,
+        default=None,
+        help="Export pending promoted (`star: true` / `#loom`) notes and local image paths to JSON",
+    )
+    parser.add_argument(
+        "--apply-json",
+        type=Path,
+        default=None,
+        help="Apply Agent-transcribed visual notes from JSON back into Obsidian notes",
+    )
+    parser.add_argument("--root", type=Path, default=CLIPPINGS_ROOT, help="Clippings root directory")
+    parser.add_argument("--vault", type=Path, default=VAULT_ROOT, help="Obsidian vault root directory")
+    parser.add_argument("--limit", type=int, default=0, help="Max pending notes to export (0 = all)")
     parser.add_argument(
         "--min-side",
         type=int,
         default=MIN_IMAGE_SIDE,
         help=f"Minimum width and height in pixels for local image filter (default: {MIN_IMAGE_SIDE})",
     )
-    parser.add_argument(
-        "--threshold",
-        type=float,
-        default=0.55,
-        help="Deprecated/ignored (gemini-decision-1 image gating is disabled)",
-    )
-    parser.add_argument("--dry-run", action="store_true", help="Scan & count only without API calls or writes")
-    parser.add_argument("--no-sync", action="store_true", help="Skip loom-rag incremental sync after enrichment")
+    parser.add_argument("--dry-run", action="store_true", help="Scan & report pending promoted notes only")
+    parser.add_argument("--no-sync", action="store_true", help="Skip loom-rag incremental sync after --apply-json")
     args = parser.parse_args()
 
-    cfg = load_config()
-    api_key = str(cfg.get("gemini_api_key") or "").strip()
-    if not api_key and not args.dry_run:
-        raise SystemExit("Missing gemini_api_key in ~/.config/loom/config.json")
+    if args.export_pending and args.apply_json:
+        raise SystemExit("Please specify either --export-pending or --apply-json, not both.")
 
-    t0 = time.time()
-    print("=== Loom Multimodal Image Enrichment (Local Filter + Flash Lite Extract) ===")
-    img_idx = build_image_index(VAULT_ROOT)
-
-    candidates: list[tuple[Path, str, list[tuple[str, Path]]]] = []
-    skipped_already = 0
-    for md in sorted(CLIPPINGS_ROOT.rglob("*.md")):
-        title, already, imgs = extract_note_images(md, VAULT_ROOT, img_idx)
-        if already:
-            skipped_already += 1
-            continue
-        if imgs:
-            candidates.append((md, title, imgs))
-
-    if args.limit > 0:
-        candidates = candidates[: args.limit]
-
-    total_imgs_to_filter = sum(len(x[2]) for x in candidates)
-    print(f"  Candidates: {len(candidates)} notes ({total_imgs_to_filter} images) | Already enriched: {skipped_already}")
-    if args.dry_run or not candidates:
+    if args.apply_json:
+        print("=== Loom Image Enrichment (Apply Agent Results) ===")
+        stats = apply_enrichment_json(
+            args.apply_json.expanduser(),
+            vault_root=args.vault,
+            sync_rag=not args.no_sync,
+        )
+        print(
+            f"  Applied: updated={stats['notes_updated']} "
+            f"(with_callout={stats['notes_enriched_with_callout']}, empty_marked={stats['notes_marked_empty']}, "
+            f"skipped_unpromoted={stats['skipped_unpromoted']}, skipped_missing={stats['skipped_missing']})"
+        )
         return
 
-    lock = threading.Lock()
-    stats = {
-        "notes_processed": 0,
-        "notes_enriched": 0,
-        "notes_filtered_out": 0,
-        "notes_failed": 0,
-        "imgs_gated": 0,
-        "imgs_kept": 0,
-        "decision_in_tokens": 0,
-        "vision_in_tokens": 0,
-        "vision_out_tokens": 0,
-    }
-
-    def process_one(item: tuple[Path, str, list[tuple[str, Path]]]) -> None:
-        md, title, imgs = item
-        try:
-            kept = filter_images_local(imgs, min_side=args.min_side)
-            v_lines: list[str] = []
-            v_in = 0
-            v_out = 0
-            if kept:
-                v_lines, v_in, v_out = extract_visual_notes_flash(title, kept, api_key)
-            update_markdown_with_enrichment(md, v_lines, len(kept))
-            with lock:
-                stats["notes_processed"] += 1
-                stats["imgs_gated"] += len(imgs)
-                stats["imgs_kept"] += len(kept)
-                stats["vision_in_tokens"] += v_in
-                stats["vision_out_tokens"] += v_out
-                if v_lines:
-                    stats["notes_enriched"] += 1
-                else:
-                    stats["notes_filtered_out"] += 1
-                done = stats["notes_processed"]
-                if done % 50 == 0 or done == len(candidates):
-                    v_usd = (stats["vision_in_tokens"] / 1e6) * PRICE_FLASH_LITE_IN + (
-                        stats["vision_out_tokens"] / 1e6
-                    ) * PRICE_FLASH_LITE_OUT
-                    print(
-                        f"  [PROGRESS] {done}/{len(candidates)} notes | "
-                        f"kept {stats['imgs_kept']}/{stats['imgs_gated']} imgs | "
-                        f"spend ~${v_usd:.4f} ({time.time()-t0:.0f}s)",
-                        flush=True,
-                    )
-        except Exception as e:
-            with lock:
-                stats["notes_failed"] += 1
-            print(f"  [WARN] Failed {md.name}: {e}", flush=True)
-
-    with ThreadPoolExecutor(max_workers=max(1, args.workers)) as ex:
-        futs = [ex.submit(process_one, c) for c in candidates]
-        for fut in as_completed(futs):
-            fut.result()
-
-    v_usd = (stats["vision_in_tokens"] / 1e6) * PRICE_FLASH_LITE_IN + (
-        stats["vision_out_tokens"] / 1e6
-    ) * PRICE_FLASH_LITE_OUT
-
-    rag_res = None
-    embed_usd = 0.0
-    if not args.no_sync and stats["notes_enriched"] > 0:
-        print("=== Running Incremental Loom RAG Sync ===")
-        sys.path.insert(0, str(RAG_DIR))
-        from rag_engine import ObsidianRAG
-
-        rag = ObsidianRAG()
-        rag_res = rag.sync(force=False)
-        # Estimate embedding cost: ~500 tokens/chunk * $0.20/1M
-        embed_usd = (rag_res.get("new_chunks_embedded", 0) * 500 / 1e6) * 0.20
-        print(
-            f"  [RAG] docs={rag_res['total_docs']} | chunks={rag_res['total_chunks']} | "
-            f"updated={rag_res['updated']} | new_chunks={rag_res['new_chunks_embedded']} ({rag_res['elapsed_sec']}s)"
+    if args.export_pending and not args.dry_run:
+        print("=== Loom Image Enrichment (Export Pending Starred Notes) ===")
+        payload = export_pending_json(
+            args.export_pending.expanduser(),
+            clippings_root=args.root,
+            vault_root=args.vault,
+            limit=args.limit,
+            min_side=args.min_side,
         )
+        print(
+            f"  Exported {payload['pending_count']} promoted notes ({payload['pending_images']} images) -> {args.export_pending}\n"
+            f"  Skipped: unpromoted={payload['skipped_unpromoted']}, already_enriched={payload['skipped_already']}, no_images={payload['skipped_no_images']}"
+        )
+        return
 
-    total_usd = v_usd + embed_usd
-    bill = {
-        **stats,
-        "elapsed_sec": round(time.time() - t0, 1),
-        "cost_usd": {
-            "decision_1": 0.0,
-            "flash_lite_vision": round(v_usd, 4),
-            "embedding_2_est": round(embed_usd, 4),
-            "total_usd": round(total_usd, 4),
-            "total_cny": round(total_usd * USD_TO_CNY, 2),
-        },
-        "rag": rag_res,
-    }
-    print("\nBILL_JSON:" + json.dumps(bill, ensure_ascii=False))
+    print("=== Loom Image Enrichment (Scan Starred Notes Only · Zero Vision API) ===")
+    payload = scan_pending_notes(
+        clippings_root=args.root,
+        vault_root=args.vault,
+        limit=args.limit,
+        min_side=args.min_side,
+    )
+    print(
+        f"  Pending promoted notes: {payload['pending_count']} ({payload['pending_images']} images)\n"
+        f"  Skipped: unpromoted={payload['skipped_unpromoted']}, already_enriched={payload['skipped_already']}, no_images={payload['skipped_no_images']}"
+    )
 
 
 if __name__ == "__main__":

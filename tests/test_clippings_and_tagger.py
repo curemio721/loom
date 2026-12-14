@@ -15,7 +15,8 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 import clean_clippings_priority_and_x_titles as cleaner  # noqa: E402
 import loom_decision_tagger as tagger  # noqa: E402
-import loom_enrich_images as enricher  # noqa: E402
+import loom_enrich_images as enrich_mod  # noqa: E402
+import loom_transcribe_starred_videos as vid_mod  # noqa: E402
 import migrate_clippings_frontmatter as migrator  # noqa: E402
 import x_likes_apply as apply_mod  # noqa: E402
 import x_likes_fetch as fetch_mod  # noqa: E402
@@ -200,8 +201,10 @@ class TestXLikesApplySchema(unittest.TestCase):
             self.assertNotIn("summary:", tweet_md)
             self.assertNotIn("**AI 摘要**", tweet_md)
             self.assertIn("你好，世界", tweet_md)
+            self.assertIn("[查看原帖](https://x.com/tester/status/999001)", tweet_md)
             self.assertIn("<video src=", tweet_md)
-            self.assertIn("> [!note]- 查看原文（英文）", tweet_md)
+            self.assertNotIn("> [!note]- 查看原文", tweet_md)
+            self.assertNotIn("Hello world", tweet_md)
 
             art_path = notes_dir / "2026-12-12 - A & B Test X Article.md"
             self.assertTrue(art_path.exists())
@@ -410,6 +413,256 @@ class TestMigrateClippingsFrontmatter(unittest.TestCase):
             res2 = migrator.migrate_directory(root, dry_run=False, samples=0)
             self.assertEqual(res2["per_dir"]["X"]["changed"], 0)
             self.assertEqual(res2["per_dir"]["Others"]["changed"], 0)
+
+    def test_strip_original_text_callout_idempotent_and_preserves_rest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "Clippings"
+            (root / "X").mkdir(parents=True)
+
+            note = root / "X" / "2026-12-10 - translated.md"
+            note.write_text(
+                "---\n"
+                'title: "Translated Note"\n'
+                'url: "https://x.com/a/status/123"\n'
+                "read: true\n"
+                "star: true\n"
+                "loom_img_enriched: true\n"
+                "---\n\n"
+                "# Translated Note\n\n"
+                "> **作者**：Alice · **发布**：2026-12-10 · [查看原帖](https://x.com/a/status/123)\n\n"
+                "这是中文译文正文，附带 [查看原文](https://example.com) 普通链接。\n\n"
+                "![[Attachments/x/123/01.jpg]]\n\n"
+                '<video src="https://video.twimg.com/v.mp4" controls></video>\n\n'
+                "> [!note]- 查看原文（英文）\n"
+                "> Original English paragraph 1.\n"
+                ">\n"
+                "> Original English paragraph 2.\n\n"
+                "> [!abstract]- Loom 视觉解析（共 1 张干货图）\n"
+                "> - **图 1（`01.jpg`）**：关键架构图解析。\n",
+                encoding="utf-8",
+            )
+
+            res1 = migrator.migrate_directory(root, dry_run=False, samples=0)
+            self.assertEqual(res1["per_dir"]["X"]["changed"], 1)
+            self.assertEqual(res1["per_dir"]["X"]["removed_orig_callout"], 1)
+
+            cleaned = note.read_text(encoding="utf-8")
+            self.assertNotIn("> [!note]- 查看原文", cleaned)
+            self.assertNotIn("Original English paragraph", cleaned)
+            # Preserved fields & blocks
+            self.assertIn("read: true\n", cleaned)
+            self.assertIn("star: true\n", cleaned)
+            self.assertIn("这是中文译文正文，附带 [查看原文](https://example.com) 普通链接。", cleaned)
+            self.assertIn("![[Attachments/x/123/01.jpg]]", cleaned)
+            self.assertIn('<video src="https://video.twimg.com/v.mp4" controls></video>', cleaned)
+            self.assertIn("> [!abstract]- Loom 视觉解析（共 1 张干货图）", cleaned)
+            self.assertIn("- **图 1（`01.jpg`）**：关键架构图解析。", cleaned)
+
+            # Idempotency check
+            res2 = migrator.migrate_directory(root, dry_run=False, samples=0)
+            self.assertEqual(res2["per_dir"]["X"]["changed"], 0)
+            self.assertEqual(res2["per_dir"]["X"]["removed_orig_callout"], 0)
+            self.assertEqual(note.read_text(encoding="utf-8"), cleaned)
+
+
+class TestLoomEnrichImagesStarOnly(unittest.TestCase):
+    def test_no_flash_lite_api_in_module(self) -> None:
+        src = (SCRIPTS_DIR / "loom_enrich_images.py").read_text(encoding="utf-8")
+        self.assertNotIn("generativelanguage.googleapis.com", src)
+        self.assertNotIn("extract_visual_notes_flash", src)
+        self.assertNotIn("VISION_MODEL", src)
+        self.assertFalse(hasattr(enrich_mod, "extract_visual_notes_flash"))
+        self.assertFalse(hasattr(enrich_mod, "gate_images_decision1"))
+
+    def test_export_and_apply_only_for_promoted_notes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            clip = vault / "Clippings" / "X"
+            attach = vault / "Attachments" / "x" / "101"
+            clip.mkdir(parents=True)
+            attach.mkdir(parents=True)
+
+            img1 = attach / "01.png"
+            img2 = attach / "02.png"
+            tiny_badge = attach / "badge.png"
+            pix_big = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 200, 120), False)
+            pix_tiny = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 16, 16), False)
+            img1.write_bytes(pix_big.tobytes("png"))
+            img2.write_bytes(pix_big.tobytes("png"))
+            tiny_badge.write_bytes(pix_tiny.tobytes("png"))
+
+            unstarred = clip / "unstarred.md"
+            unstarred.write_text(
+                "---\n"
+                'title: "Unstarred"\n'
+                "read: false\n"
+                "star: false\n"
+                "---\n\n"
+                "![[Attachments/x/101/01.png]]\n",
+                encoding="utf-8",
+            )
+
+            starred = clip / "starred.md"
+            starred.write_text(
+                "---\n"
+                'title: "Starred Architecture"\n'
+                "read: true\n"
+                "star: true\n"
+                "---\n\n"
+                "Body text.\n\n"
+                "![[Attachments/x/101/01.png]]\n"
+                "![[Attachments/x/101/badge.png]]\n",
+                encoding="utf-8",
+            )
+
+            tagged_loom = clip / "tagged_loom.md"
+            tagged_loom.write_text(
+                "---\n"
+                'title: "Tagged Loom"\n'
+                "star: false\n"
+                "tags:\n"
+                "  - clippings/x\n"
+                "  - loom\n"
+                "---\n\n"
+                "![[Attachments/x/101/02.png]]\n",
+                encoding="utf-8",
+            )
+
+            export_json = Path(tmp) / "pending.json"
+            payload = enrich_mod.export_pending_json(export_json, clippings_root=vault / "Clippings", vault_root=vault)
+            self.assertEqual(payload["pending_count"], 2)
+            self.assertEqual(payload["pending_images"], 2)
+            self.assertEqual(payload["skipped_unpromoted"], 1)
+            exported_paths = {item["note_path"] for item in payload["pending"]}
+            self.assertIn(str(starred), exported_paths)
+            self.assertIn(str(tagged_loom), exported_paths)
+            self.assertNotIn(str(unstarred), exported_paths)
+            # Tiny 16x16 badge icon on starred.md must be filtered out locally
+            starred_entry = next(it for it in payload["pending"] if it["note_path"] == str(starred))
+            self.assertEqual([im["filename"] for im in starred_entry["images"]], ["01.png"])
+
+            # Build Agent visual results JSON (including an unstarred note that must be rejected)
+            apply_json = Path(tmp) / "results.json"
+            apply_json.write_text(
+                json.dumps(
+                    [
+                        {
+                            "note_path": str(starred),
+                            "visual_lines": ["- **图 1（`01.png`）**：Transformer Attention 架构图。"],
+                            "kept_count": 1,
+                        },
+                        {
+                            "note_path": str(tagged_loom),
+                            "visual_lines": [],
+                            "kept_count": 0,
+                        },
+                        {
+                            "note_path": str(unstarred),
+                            "visual_lines": ["- **图 1**：should never be written"],
+                            "kept_count": 1,
+                        },
+                    ],
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+
+            stats = enrich_mod.apply_enrichment_json(apply_json, vault_root=vault, sync_rag=False)
+            self.assertEqual(stats["notes_updated"], 2)
+            self.assertEqual(stats["notes_enriched_with_callout"], 1)
+            self.assertEqual(stats["notes_marked_empty"], 1)
+            self.assertEqual(stats["skipped_unpromoted"], 1)
+
+            starred_txt = starred.read_text(encoding="utf-8")
+            self.assertIn("loom_img_enriched: true\n", starred_txt)
+            self.assertIn("> [!abstract]- Loom 视觉解析（共 1 张干货图）", starred_txt)
+            self.assertIn("Transformer Attention 架构图", starred_txt)
+
+            tagged_txt = tagged_loom.read_text(encoding="utf-8")
+            self.assertIn("loom_img_enriched: true\n", tagged_txt)
+            self.assertNotIn("Loom 视觉解析", tagged_txt)
+
+            unstarred_txt = unstarred.read_text(encoding="utf-8")
+            self.assertNotIn("loom_img_enriched", unstarred_txt)
+            self.assertNotIn("should never be written", unstarred_txt)
+
+            # Re-scanning should find 0 pending notes now
+            after = enrich_mod.scan_pending_notes(clippings_root=vault / "Clippings", vault_root=vault)
+            self.assertEqual(after["pending_count"], 0)
+            self.assertEqual(after["skipped_already"], 2)
+            self.assertEqual(after["skipped_unpromoted"], 1)
+
+
+class TestStarredVideoTranscription(unittest.TestCase):
+    def test_only_starred_video_notes_trigger_transcribe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp) / "vault"
+            x_dir = vault / "Clippings" / "X"
+            x_dir.mkdir(parents=True)
+
+            unstarred_vid = x_dir / "unstarred_vid.md"
+            unstarred_vid.write_text(
+                "---\n"
+                'title: "Unstarred Video"\n'
+                "star: false\n"
+                "has_video: true\n"
+                "---\n\n"
+                '<video src="https://video.twimg.com/unstarred.mp4" controls></video>\n',
+                encoding="utf-8",
+            )
+
+            starred_vid = x_dir / "starred_vid.md"
+            starred_vid.write_text(
+                "---\n"
+                'title: "Starred Video"\n'
+                "star: true\n"
+                "has_video: true\n"
+                "---\n\n"
+                '<video src="https://video.twimg.com/starred.mp4" controls></video>\n',
+                encoding="utf-8",
+            )
+
+            # Dry-run must only pick up starred_vid
+            dry = vid_mod.transcribe_starred_videos(root=x_dir, vault_root=vault, dry_run=True, sync_rag=False)
+            self.assertEqual(dry["pending_count"], 1)
+            self.assertEqual(dry["skipped_unpromoted"], 1)
+            self.assertEqual(dry["pending"][0]["note_path"], str(starred_vid))
+
+            fake_audio = Path(tmp) / "fake.m4a"
+            fake_audio.write_bytes(b"fake-audio")
+
+            import loom_ingest
+
+            with (
+                patch.object(vid_mod, "load_config", return_value={"gemini_api_key": "fake-key"}),
+                patch.object(vid_mod, "download_video_audio", return_value=fake_audio) as mock_dl,
+                patch.object(
+                    loom_ingest,
+                    "transcribe_audio_gemini",
+                    return_value=("This is a transcribed talk about RLHF.", {"promptTokenCount": 100}),
+                ) as mock_asr,
+            ):
+                res = vid_mod.transcribe_starred_videos(root=x_dir, vault_root=vault, dry_run=False, sync_rag=False)
+
+            self.assertEqual(res["notes_transcribed"], 1)
+            self.assertEqual(res["videos_transcribed"], 1)
+            self.assertEqual(mock_dl.call_count, 1)
+            self.assertEqual(mock_asr.call_count, 1)
+
+            starred_txt = starred_vid.read_text(encoding="utf-8")
+            self.assertIn("loom_video_transcribed: true\n", starred_txt)
+            self.assertIn("> [!abstract]- Loom 视频转录（gemini-transcribe-1 · 共 1 段）", starred_txt)
+            self.assertIn("This is a transcribed talk about RLHF.", starred_txt)
+
+            unstarred_txt = unstarred_vid.read_text(encoding="utf-8")
+            self.assertNotIn("loom_video_transcribed", unstarred_txt)
+            self.assertNotIn("Loom 视频转录", unstarred_txt)
+
+            # Second scan is idempotent
+            after = vid_mod.scan_pending_video_notes(root=x_dir, vault_root=vault)
+            self.assertEqual(after["pending_count"], 0)
+            self.assertEqual(after["skipped_already"], 1)
+            self.assertEqual(after["skipped_unpromoted"], 1)
 
 
 class TestCleanClippingsPriorityAndXTitles(unittest.TestCase):
@@ -739,14 +992,15 @@ class TestImageEnrichmentWithoutDecision1(unittest.TestCase):
                 ("doc.pdf", wrong_ext),
                 ("missing.png", missing_img),
             ]
-            kept = enricher.filter_images_local(imgs, min_side=64)
+            kept = enrich_mod.filter_images_local(imgs, min_side=64)
             self.assertEqual(len(kept), 1)
             self.assertEqual(kept[0][1], good_img)
-            self.assertFalse(hasattr(enricher, "gate_images_decision1"))
+            self.assertFalse(hasattr(enrich_mod, "gate_images_decision1"))
+            self.assertFalse(hasattr(enrich_mod, "extract_visual_notes_flash"))
 
-    def test_main_enriches_images_without_calling_decision1(self) -> None:
+    def test_cli_export_and_apply_work_without_api_keys(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            vault = Path(tmp)
+            vault = Path(tmp) / "vault"
             clippings = vault / "Clippings" / "Web"
             attach = vault / "Attachments"
             clippings.mkdir(parents=True)
@@ -759,43 +1013,71 @@ class TestImageEnrichmentWithoutDecision1(unittest.TestCase):
 
             note = clippings / "2026-12-14 - visual.md"
             note.write_text(
-                "---\ntitle: Visual Note\n---\n\n![[arch.png]]\n![[badge.png]]\n",
+                "---\ntitle: Visual Note\nstar: true\n---\n\n![[arch.png]]\n![[badge.png]]\n",
                 encoding="utf-8",
             )
 
-            buf = io.StringIO()
-            with (
-                patch.object(enricher, "VAULT_ROOT", vault),
-                patch.object(enricher, "CLIPPINGS_ROOT", vault / "Clippings"),
-                patch.object(enricher, "load_config", return_value={"gemini_api_key": "fake-key"}),
-                patch.object(
-                    enricher,
-                    "http_post_json",
-                    side_effect=AssertionError("Direct HTTP/Decision 1 calls must not occur"),
-                ),
-                patch.object(
-                    enricher,
-                    "extract_visual_notes_flash",
-                    return_value=(["- **图 1（`arch.png`）**：核心架构图"], 100, 40),
-                ) as mock_flash,
-                patch.object(sys, "argv", ["loom_enrich_images.py", "--no-sync", "--workers", "1"]),
-                redirect_stdout(buf),
-            ):
-                enricher.main()
+            pending_json = Path(tmp) / "pending.json"
+            results_json = Path(tmp) / "results.json"
 
-            self.assertEqual(mock_flash.call_count, 1)
-            kept_arg = mock_flash.call_args[0][1]
-            self.assertEqual(len(kept_arg), 1)
-            self.assertEqual(kept_arg[0][1], good_img)
+            buf1 = io.StringIO()
+            with (
+                patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "loom_enrich_images.py",
+                        "--vault",
+                        str(vault),
+                        "--root",
+                        str(vault / "Clippings"),
+                        "--export-pending",
+                        str(pending_json),
+                    ],
+                ),
+                redirect_stdout(buf1),
+            ):
+                enrich_mod.main()
+
+            exported = json.loads(pending_json.read_text(encoding="utf-8"))
+            self.assertEqual(exported["pending_count"], 1)
+            self.assertEqual([im["filename"] for im in exported["pending"][0]["images"]], ["arch.png"])
+
+            results_json.write_text(
+                json.dumps(
+                    [
+                        {
+                            "note_path": str(note),
+                            "visual_lines": ["- **图 1（`arch.png`）**：核心架构图"],
+                            "kept_count": 1,
+                        }
+                    ],
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+
+            buf2 = io.StringIO()
+            with (
+                patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "loom_enrich_images.py",
+                        "--vault",
+                        str(vault),
+                        "--apply-json",
+                        str(results_json),
+                        "--no-sync",
+                    ],
+                ),
+                redirect_stdout(buf2),
+            ):
+                enrich_mod.main()
 
             updated = note.read_text(encoding="utf-8")
             self.assertIn("loom_img_enriched: true", updated)
             self.assertIn("> [!abstract]- Loom 视觉解析（共 1 张干货图）", updated)
-            self.assertIn("BILL_JSON:", buf.getvalue())
-            bill_str = buf.getvalue().split("BILL_JSON:", 1)[1].strip()
-            bill = json.loads(bill_str)
-            self.assertEqual(bill["decision_in_tokens"], 0)
-            self.assertEqual(bill["cost_usd"]["decision_1"], 0.0)
 
 
 if __name__ == "__main__":
