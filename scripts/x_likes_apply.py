@@ -10,6 +10,7 @@ import html as html_lib
 import json
 import re
 import sys
+import unicodedata
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -166,7 +167,9 @@ def derive_tweet_title(tweet: dict) -> str:
 
 
 def sanitize_filename(name: str, max_len: int = 64) -> str:
-    name = re.sub(r'[\\/:*?"<>|\r\n#^\[\]]+', " ", name or "")
+    # Strip Unicode unassigned/private-use/surrogate/control/format chars rejected by macOS APFS (Errno 92 EILSEQ)
+    cleaned = "".join(ch for ch in (name or "") if unicodedata.category(ch) not in ("Cn", "Co", "Cs", "Cc", "Cf"))
+    name = re.sub(r'[\\/:*?"<>|\r\n#^\[\]]+', " ", cleaned)
     name = re.sub(r"\s+", " ", name).strip(" .")
     if len(name) > max_len:
         if (

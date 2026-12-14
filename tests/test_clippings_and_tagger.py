@@ -11,6 +11,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import clean_clippings_priority_and_x_titles as cleaner  # noqa: E402
 import loom_decision_tagger as tagger  # noqa: E402
 import migrate_clippings_frontmatter as migrator  # noqa: E402
 import x_likes_apply as apply_mod  # noqa: E402
@@ -373,6 +374,8 @@ class TestXLikesApplySchema(unittest.TestCase):
                 self.assertNotIn(ch, p2.name)
             self.assertIn("Building reliable multi-agent workflows", p1.name)
             self.assertIn("(22222)", p2.name)
+            # Unassigned/control Unicode chars (e.g. U+1FAEA rejected by macOS APFS with EILSEQ) must be stripped
+            self.assertEqual(apply_mod.sanitize_filename("finally uncensored \U0001faea"), "finally uncensored")
 
 
 class TestObsidianBasesNoPriorityDependency(unittest.TestCase):
@@ -382,6 +385,7 @@ class TestObsidianBasesNoPriorityDependency(unittest.TestCase):
         base_files = [
             apply_mod.VAULT_ROOT / "Clippings" / "收藏库.base",
             apply_mod.VAULT_ROOT / "Clippings" / "收藏侧栏导航.base",
+            apply_mod.VAULT_ROOT / "Clippings" / "X" / "X 侧栏导航.base",
         ]
         missing = [str(bf) for bf in base_files if not bf.exists()]
         if missing:
@@ -473,6 +477,250 @@ class TestMigrateClippingsFrontmatter(unittest.TestCase):
             res2 = migrator.migrate_directory(root, dry_run=False, samples=0)
             self.assertEqual(res2["per_dir"]["X"]["changed"], 0)
             self.assertEqual(res2["per_dir"]["Others"]["changed"], 0)
+
+
+class TestCleanClippingsPriorityAndXTitles(unittest.TestCase):
+    def test_clean_priority_restore_titles_preserve_articles_and_update_wikilinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp)
+            clippings = vault / "Clippings"
+            x_dir = clippings / "X"
+            xhs_dir = clippings / "Xiaohongshu"
+            others_dir = clippings / "Others"
+            wiki_dir = vault / "ai科研" / "Wiki"
+            for d in (x_dir, xhs_dir, others_dir, wiki_dir):
+                d.mkdir(parents=True)
+
+            # 1. X-Article: must preserve original author title & filename, only strip priority
+            art_file = x_dir / "2026-12-01 - Deep Dive into KV Cache & FlashAttention.md"
+            art_file.write_text(
+                "---\n"
+                'title: "Deep Dive into KV Cache & FlashAttention"\n'
+                "source: x-article\n"
+                'author: "Researcher (@res)"\n'
+                'tweet_id: "article_900001"\n'
+                'url: "https://x.com/res/status/900001"\n'
+                "published: 2026-12-01\n"
+                "saved: 2026-12-02\n"
+                'category: "AI与Agent"\n'
+                "priority: 9.25\n"
+                "read: true\n"
+                "star: true\n"
+                "---\n\n"
+                "# Deep Dive into KV Cache & FlashAttention\n\n"
+                "> **作者**：Researcher (@res) · **发布**：2026-12-01 · [查看原帖](https://x.com/res/status/900001)\n\n"
+                "Full article body.\n",
+                encoding="utf-8",
+            )
+
+            # 2. Host tweet linked to local X-Article: keeps linked article title & avoids collision with (90001)
+            host_tweet = x_dir / "2026-12-01 - AI总结的KV缓存长文标题.md"
+            host_tweet.write_text(
+                "---\n"
+                'title: "AI总结的KV缓存长文标题"\n'
+                "source: x\n"
+                'author: "Researcher (@res)"\n'
+                'tweet_id: "20000000090001"\n'
+                'url: "https://x.com/res/status/20000000090001"\n'
+                "published: 2026-12-01\n"
+                "saved: 2026-12-02\n"
+                'category: "AI与Agent"\n'
+                "priority: 8.50\n"
+                "read: false\n"
+                "star: false\n"
+                'cover: "[[Attachments/x/article_900001/01.jpg]]"\n'
+                "---\n\n"
+                "# AI总结的KV缓存长文标题\n\n"
+                "> **作者**：Researcher (@res) · **发布**：2026-12-01 · [查看原帖](https://x.com/res/status/20000000090001)\n\n"
+                "https://x.com/i/article/900001\n\n"
+                "> [!abstract] X 长文 · [[Clippings/X/2026-12-01 - Deep Dive into KV Cache & FlashAttention|中文翻译别名]]\n"
+                "> ![[Attachments/x/article_900001/01.jpg]]\n",
+                encoding="utf-8",
+            )
+
+            # 3. Foreign tweet with Chinese translation + `> [!note]- 查看原文` (including embedded 【引用】) + Loom 视觉解析
+            en_tweet = x_dir / "2026-12-02 - AI总结的马斯克管Bot建议.md"
+            en_tweet.write_text(
+                "---\n"
+                'title: "AI总结的马斯克管Bot建议"\n'
+                "source: x\n"
+                'author: "Elon Musk (@elonmusk)"\n'
+                'tweet_id: "20000000012345"\n'
+                'url: "https://x.com/elonmusk/status/20000000012345"\n'
+                "published: 2026-12-02\n"
+                "saved: 2026-12-03\n"
+                'category: "AI与Agent"\n'
+                "priority: 6.18\n"
+                "read: true\n"
+                "star: true\n"
+                'cover: "[[Attachments/x/20000000012345/01.webp]]"\n'
+                "---\n\n"
+                "# AI总结的马斯克管Bot建议\n\n"
+                "> **作者**：Elon Musk (@elonmusk) · **发布**：2026-12-02 · [查看原帖](https://x.com/elonmusk/status/20000000012345)\n\n"
+                "给每个 Bot 分配一项具体职责，就像管理公司里的员工一样\n\n"
+                "![[Attachments/x/20000000012345/01.webp]]\n\n"
+                "> [!note]- 查看原文（英文）\n"
+                "> Give each Bot a specific job, just like people in a company\n"
+                ">\n"
+                "> 【引用】引用推文 · Someone (@someone)\n"
+                "> > Quoted text that must not pollute title.\n\n"
+                "> [!abstract]- Loom 视觉解析（共 1 张干货图）\n"
+                "> - **图 1**：组织架构图\n\n"
+                "## 图片 OCR 文本\n"
+                "Chief of Staff\n",
+                encoding="utf-8",
+            )
+
+            # 4. Two Chinese tweets with identical truncated titles to test collision handling
+            zh_tweet_1 = x_dir / "2026-12-03 - AI标题A.md"
+            zh_tweet_1.write_text(
+                "---\n"
+                'title: "AI标题A"\n'
+                "source: x\n"
+                'author: "UserA (@a)"\n'
+                'tweet_id: "30000000011111"\n'
+                'url: "https://x.com/a/status/30000000011111"\n'
+                "published: 2026-12-03\n"
+                "saved: 2026-12-03\n"
+                'category: "思考与成长"\n'
+                "priority: 5.00\n"
+                "read: false\n"
+                "star: false\n"
+                "---\n\n"
+                "# AI标题A\n\n"
+                "> **作者**：UserA (@a) · **发布**：2026-12-03 · [查看原帖](https://x.com/a/status/30000000011111)\n\n"
+                "@someone https://t.co/abc 今天用 Qwen3.5 跑通了本地检索。\n",
+                encoding="utf-8",
+            )
+            zh_tweet_2 = x_dir / "2026-12-03 - AI标题B.md"
+            zh_tweet_2.write_text(
+                "---\n"
+                'title: "AI标题B"\n'
+                "source: x\n"
+                'author: "UserB (@b)"\n'
+                'tweet_id: "30000000022222"\n'
+                'url: "https://x.com/b/status/30000000022222"\n'
+                "published: 2026-12-03\n"
+                "saved: 2026-12-03\n"
+                'category: "思考与成长"\n'
+                "priority: 4.50\n"
+                "read: false\n"
+                "star: false\n"
+                "---\n\n"
+                "# AI标题B\n\n"
+                "> **作者**：UserB (@b) · **发布**：2026-12-03 · [查看原帖](https://x.com/b/status/30000000022222)\n\n"
+                "今天用 Qwen3.5 跑通了本地检索。\n",
+                encoding="utf-8",
+            )
+
+            # 5. Non-X notes (Xiaohongshu & Others) must only lose `priority:`
+            xhs_file = xhs_dir / "2026-12-01 - 小红书笔记.md"
+            xhs_file.write_text(
+                "---\n"
+                'title: "小红书笔记"\n'
+                "source: xiaohongshu\n"
+                "priority: 7.20\n"
+                "read: false\n"
+                "star: true\n"
+                "---\n\n# 小红书笔记\n\n正文。\n",
+                encoding="utf-8",
+            )
+            other_file = others_dir / "2026-12-01 - 微信文章.md"
+            other_file.write_text(
+                "---\n"
+                'title: "微信文章"\n'
+                "source: wechat\n"
+                "priority: 6.0\n"
+                "read: true\n"
+                "star: false\n"
+                "---\n\n# 微信文章\n\n正文。\n",
+                encoding="utf-8",
+            )
+
+            # 6. Wiki note linking to the renamed English tweet
+            wiki_file = wiki_dir / "Guide.md"
+            wiki_file.write_text(
+                "参考：[[Clippings/X/2026-12-02 - AI总结的马斯克管Bot建议|马斯克建议]]\n"
+                "以及短链：[[2026-12-02 - AI总结的马斯克管Bot建议#图片 OCR 文本]]\n",
+                encoding="utf-8",
+            )
+
+            # Dry-run must not modify disk
+            dry_stats = cleaner.run_migration(clippings_root=clippings, vault_root=vault, dry_run=True, sample=10)
+            self.assertEqual(dry_stats["priority_removed"], 7)
+            self.assertEqual(dry_stats["x_articles_preserved"], 1)
+            self.assertEqual(dry_stats["x_files_renamed"], 4)
+            self.assertEqual(dry_stats["wikilinks_updated"], 2)
+            self.assertTrue(en_tweet.exists())
+            self.assertIn("priority: 6.18", en_tweet.read_text(encoding="utf-8"))
+
+            # Real run
+            res1 = cleaner.run_migration(clippings_root=clippings, vault_root=vault, dry_run=False, sample=10)
+            self.assertEqual(res1["priority_removed"], 7)
+            self.assertEqual(res1["x_articles_preserved"], 1)
+            self.assertEqual(res1["x_files_renamed"], 4)
+            self.assertEqual(res1["wikilinks_updated"], 2)
+
+            # Verify X-Article preserved filename & title, removed priority
+            self.assertTrue(art_file.exists())
+            art_txt = art_file.read_text(encoding="utf-8")
+            self.assertNotIn("priority:", art_txt)
+            self.assertIn('title: "Deep Dive into KV Cache & FlashAttention"', art_txt)
+            self.assertIn("read: true\n", art_txt)
+            self.assertIn("star: true\n", art_txt)
+
+            # Verify host tweet kept article title and avoided collision via (90001)
+            expected_host = x_dir / "2026-12-01 - Deep Dive into KV Cache & FlashAttention (90001).md"
+            self.assertTrue(expected_host.exists())
+            self.assertFalse(host_tweet.exists())
+            self.assertIn('title: "Deep Dive into KV Cache & FlashAttention"', expected_host.read_text(encoding="utf-8"))
+
+            # Verify foreign tweet used original English text, preserved translation/visual/OCR/cover/star/read
+            expected_en = x_dir / "2026-12-02 - Give each Bot a specific job, just like people in a company.md"
+            self.assertTrue(expected_en.exists())
+            self.assertFalse(en_tweet.exists())
+            en_txt = expected_en.read_text(encoding="utf-8")
+            self.assertNotIn("priority:", en_txt)
+            self.assertNotIn("status:", en_txt)
+            self.assertNotIn("summary:", en_txt)
+            self.assertIn('title: "Give each Bot a specific job, just like people in a company"', en_txt)
+            self.assertIn("# Give each Bot a specific job, just like people in a company\n", en_txt)
+            self.assertIn("给每个 Bot 分配一项具体职责", en_txt)
+            self.assertIn("Loom 视觉解析", en_txt)
+            self.assertIn("图片 OCR 文本", en_txt)
+            self.assertIn('cover: "[[Attachments/x/20000000012345/01.webp]]"', en_txt)
+            self.assertIn("read: true\n", en_txt)
+            self.assertIn("star: true\n", en_txt)
+
+            # Verify Chinese collision handling
+            zh1_new = x_dir / "2026-12-03 - 今天用 Qwen3.5 跑通了本地检索.md"
+            zh2_new = x_dir / "2026-12-03 - 今天用 Qwen3.5 跑通了本地检索 (22222).md"
+            self.assertTrue(zh1_new.exists())
+            self.assertTrue(zh2_new.exists())
+
+            # Verify non-X notes stripped priority and kept other fields
+            self.assertNotIn("priority:", xhs_file.read_text(encoding="utf-8"))
+            self.assertIn("star: true\n", xhs_file.read_text(encoding="utf-8"))
+            self.assertNotIn("priority:", other_file.read_text(encoding="utf-8"))
+            self.assertIn("read: true\n", other_file.read_text(encoding="utf-8"))
+
+            # Verify Wiki wikilinks updated cleanly
+            wiki_txt = wiki_file.read_text(encoding="utf-8")
+            self.assertIn(
+                "[[Clippings/X/2026-12-02 - Give each Bot a specific job, just like people in a company|马斯克建议]]",
+                wiki_txt,
+            )
+            self.assertIn(
+                "[[2026-12-02 - Give each Bot a specific job, just like people in a company#图片 OCR 文本]]",
+                wiki_txt,
+            )
+
+            # Idempotency check: second run must make 0 changes
+            res2 = cleaner.run_migration(clippings_root=clippings, vault_root=vault, dry_run=False, sample=10)
+            self.assertEqual(res2["priority_removed"], 0)
+            self.assertEqual(res2["x_titles_updated"], 0)
+            self.assertEqual(res2["x_files_renamed"], 0)
+            self.assertEqual(res2["wikilinks_updated"], 0)
 
 
 if __name__ == "__main__":
