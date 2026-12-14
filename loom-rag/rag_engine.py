@@ -771,7 +771,7 @@ class ObsidianRAG:
         has_video: bool | None = None,
         date_from: str | None = None,
         auto_sync: bool = True,
-        rerank: bool = True,
+        rerank: bool = False,
         reading_goal: str | None = None,
     ) -> dict[str, Any]:
         if auto_sync:

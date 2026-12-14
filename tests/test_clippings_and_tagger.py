@@ -7,12 +7,15 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
+import pymupdf
+
 SCRIPTS_DIR = Path(__file__).resolve().parent.parent / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 import clean_clippings_priority_and_x_titles as cleaner  # noqa: E402
 import loom_decision_tagger as tagger  # noqa: E402
+import loom_enrich_images as enricher  # noqa: E402
 import migrate_clippings_frontmatter as migrator  # noqa: E402
 import x_likes_apply as apply_mod  # noqa: E402
 import x_likes_fetch as fetch_mod  # noqa: E402
@@ -65,8 +68,8 @@ class TestDecisionTaggerXDisabled(unittest.TestCase):
             self.assertEqual(res_pending["processed"], 0)
             self.assertEqual(json.loads(out_path.read_text(encoding="utf-8")), pre_meta)
 
-    def test_cli_x_modes_skip_without_api_key(self) -> None:
-        for flag in ("--x-classify-only", "--x-pending"):
+    def test_cli_all_modes_skip_without_api_key(self) -> None:
+        for flag in ("--x-classify-only", "--x-pending", "--clippings", "--rescore-all"):
             buf = io.StringIO()
             with (
                 patch.object(sys, "argv", ["loom_decision_tagger.py", flag]),
@@ -81,88 +84,18 @@ class TestDecisionTaggerXDisabled(unittest.TestCase):
                     "generate_summary_and_meta",
                     side_effect=AssertionError("must not call Flash"),
                 ),
+                patch.object(
+                    tagger,
+                    "http_post_json",
+                    side_effect=AssertionError("must not send any HTTP request"),
+                ),
                 redirect_stdout(buf),
             ):
                 tagger.main()
             out = buf.getvalue()
+            self.assertIn("Disabled", out)
             self.assertIn("TAGGER_JSON:", out)
             self.assertIn('"disabled": true', out)
-
-    def test_run_rescore_all_excludes_clippings_x(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            clippings = tmp_path / "Clippings"
-            (clippings / "X").mkdir(parents=True)
-            (clippings / "Web").mkdir(parents=True)
-
-            x_note = clippings / "X" / "2026-12-13 - tweet.md"
-            x_original = '---\ntitle: "Tweet"\nread: false\nstar: false\n---\n\nHello X.\n'
-            x_note.write_text(x_original, encoding="utf-8")
-
-            web_note = clippings / "Web" / "2026-12-13 - web.md"
-            web_note.write_text('---\ntitle: "Web Article"\n---\n\nWeb body.\n', encoding="utf-8")
-
-            report_dir = tmp_path / "cache" / "loom"
-            with (
-                patch.object(tagger, "CLIPPINGS_ROOT", clippings),
-                patch.object(tagger, "DB_PATH", tmp_path / "nonexistent.db"),
-                patch.object(tagger.Path, "home", return_value=tmp_path),
-                patch.object(
-                    tagger,
-                    "classify_and_score_decision1",
-                    return_value=("AI科研", 8.25, 8.25, 100),
-                ) as mock_d1,
-            ):
-                rep = tagger.run_rescore_all("fake-key", workers=2)
-
-            self.assertEqual(rep["processed"], 1)
-            self.assertEqual(mock_d1.call_count, 1)
-            # Clippings/X note must remain untouched without priority
-            self.assertEqual(x_note.read_text(encoding="utf-8"), x_original)
-            self.assertNotIn("priority:", x_note.read_text(encoding="utf-8"))
-            # Clippings/Web note was rescored
-            web_updated = web_note.read_text(encoding="utf-8")
-            self.assertIn("priority: 8.25", web_updated)
-            self.assertIn('category: "AI科研"', web_updated)
-            self.assertTrue((tmp_path / ".cache" / "loom" / "rescore_report.json").exists())
-
-    def test_run_clippings_untagged_keeps_non_x_behavior(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            clippings = Path(tmp) / "Clippings"
-            (clippings / "X").mkdir(parents=True)
-            (clippings / "Web").mkdir(parents=True)
-            (clippings / "Others").mkdir(parents=True)
-
-            x_note = clippings / "X" / "2026-12-13 - tweet.md"
-            x_original = '---\ntitle: "Tweet"\nread: false\nstar: false\n---\n\nHello X.\n'
-            x_note.write_text(x_original, encoding="utf-8")
-
-            web_note = clippings / "Web" / "2026-12-13 - web.md"
-            web_note.write_text('---\ntitle: "Web Note"\n---\n\nSome content.\n', encoding="utf-8")
-
-            with (
-                patch.object(tagger, "CLIPPINGS_ROOT", clippings),
-                patch.object(
-                    tagger,
-                    "classify_and_score_decision1",
-                    return_value=("工具与资源", 7.5, 7.5, 80),
-                ) as mock_d1,
-                patch.object(
-                    tagger,
-                    "generate_summary_and_meta",
-                    return_value=({"summary": "实用工具简介"}, 50, 20),
-                ) as mock_sum,
-            ):
-                totals = tagger.run_clippings_untagged("fake-key", workers=2)
-
-            self.assertEqual(totals["processed"], 1)
-            self.assertEqual(mock_d1.call_count, 1)
-            self.assertEqual(mock_sum.call_count, 1)
-            self.assertEqual(x_note.read_text(encoding="utf-8"), x_original)
-            web_updated = web_note.read_text(encoding="utf-8")
-            self.assertIn('category: "工具与资源"', web_updated)
-            self.assertIn("priority: 7.5", web_updated)
-            self.assertIn('summary: "实用工具简介"', web_updated)
 
 
 class TestXLikesFetchTranslationQueue(unittest.TestCase):
@@ -721,6 +654,148 @@ class TestCleanClippingsPriorityAndXTitles(unittest.TestCase):
             self.assertEqual(res2["x_titles_updated"], 0)
             self.assertEqual(res2["x_files_renamed"], 0)
             self.assertEqual(res2["wikilinks_updated"], 0)
+
+
+class TestClippingsDecisionTaggerDisabled(unittest.TestCase):
+    def test_clippings_and_rescore_are_safe_noops_without_api_or_writes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            clippings = Path(tmp) / "Clippings"
+            (clippings / "Web").mkdir(parents=True)
+            note = clippings / "Web" / "2026-12-10 - sample.md"
+            original = "---\ntitle: Sample Web Note\n---\n\nBody text.\n"
+            note.write_text(original, encoding="utf-8")
+
+            with (
+                patch.object(tagger, "CLIPPINGS_ROOT", clippings),
+                patch.object(
+                    tagger,
+                    "classify_and_score_decision1",
+                    side_effect=AssertionError("gemini-decision-1 must NOT be called"),
+                ),
+                patch.object(
+                    tagger,
+                    "generate_summary_and_meta",
+                    side_effect=AssertionError("generate_summary_and_meta must NOT be called"),
+                ),
+                patch.object(
+                    tagger,
+                    "http_post_json",
+                    side_effect=AssertionError("No HTTP requests may be sent"),
+                ),
+            ):
+                res_clip = tagger.run_clippings_untagged("fake-key")
+                res_all = tagger.run_rescore_all("fake-key")
+
+            self.assertEqual(res_clip, {"processed": 0, "disabled": True})
+            self.assertEqual(res_all, {"processed": 0, "disabled": True})
+            self.assertEqual(note.read_text(encoding="utf-8"), original)
+
+    def test_cli_clippings_and_rescore_exit_cleanly_without_api_key(self) -> None:
+        for flag in ("--clippings", "--rescore-all"):
+            buf = io.StringIO()
+            with (
+                patch.object(tagger, "load_config", return_value={}),
+                patch.object(
+                    tagger,
+                    "http_post_json",
+                    side_effect=AssertionError("No HTTP requests may be sent"),
+                ),
+                patch.object(sys, "argv", ["loom_decision_tagger.py", flag]),
+                redirect_stdout(buf),
+            ):
+                tagger.main()
+            output = buf.getvalue()
+            self.assertIn("Disabled", output)
+            self.assertIn("TAGGER_JSON:", output)
+
+
+class TestImageEnrichmentWithoutDecision1(unittest.TestCase):
+    @staticmethod
+    def _write_png(path: Path, width: int, height: int) -> None:
+        pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, width, height), False)
+        path.write_bytes(pix.tobytes("png"))
+
+    def test_filter_images_local_checks_existence_format_and_dimensions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            good_img = root / "diagram.png"
+            tiny_img = root / "icon.png"
+            empty_img = root / "empty.png"
+            bad_img = root / "corrupt.jpg"
+            wrong_ext = root / "doc.pdf"
+            missing_img = root / "missing.png"
+
+            self._write_png(good_img, 200, 120)
+            self._write_png(tiny_img, 32, 32)
+            empty_img.write_bytes(b"")
+            bad_img.write_bytes(b"not-a-valid-image")
+            wrong_ext.write_bytes(b"%PDF-1.4")
+
+            imgs = [
+                ("diagram.png", good_img),
+                ("icon.png", tiny_img),
+                ("empty.png", empty_img),
+                ("corrupt.jpg", bad_img),
+                ("doc.pdf", wrong_ext),
+                ("missing.png", missing_img),
+            ]
+            kept = enricher.filter_images_local(imgs, min_side=64)
+            self.assertEqual(len(kept), 1)
+            self.assertEqual(kept[0][1], good_img)
+            self.assertFalse(hasattr(enricher, "gate_images_decision1"))
+
+    def test_main_enriches_images_without_calling_decision1(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            vault = Path(tmp)
+            clippings = vault / "Clippings" / "Web"
+            attach = vault / "Attachments"
+            clippings.mkdir(parents=True)
+            attach.mkdir(parents=True)
+
+            good_img = attach / "arch.png"
+            tiny_img = attach / "badge.png"
+            self._write_png(good_img, 256, 128)
+            self._write_png(tiny_img, 16, 16)
+
+            note = clippings / "2026-12-14 - visual.md"
+            note.write_text(
+                "---\ntitle: Visual Note\n---\n\n![[arch.png]]\n![[badge.png]]\n",
+                encoding="utf-8",
+            )
+
+            buf = io.StringIO()
+            with (
+                patch.object(enricher, "VAULT_ROOT", vault),
+                patch.object(enricher, "CLIPPINGS_ROOT", vault / "Clippings"),
+                patch.object(enricher, "load_config", return_value={"gemini_api_key": "fake-key"}),
+                patch.object(
+                    enricher,
+                    "http_post_json",
+                    side_effect=AssertionError("Direct HTTP/Decision 1 calls must not occur"),
+                ),
+                patch.object(
+                    enricher,
+                    "extract_visual_notes_flash",
+                    return_value=(["- **图 1（`arch.png`）**：核心架构图"], 100, 40),
+                ) as mock_flash,
+                patch.object(sys, "argv", ["loom_enrich_images.py", "--no-sync", "--workers", "1"]),
+                redirect_stdout(buf),
+            ):
+                enricher.main()
+
+            self.assertEqual(mock_flash.call_count, 1)
+            kept_arg = mock_flash.call_args[0][1]
+            self.assertEqual(len(kept_arg), 1)
+            self.assertEqual(kept_arg[0][1], good_img)
+
+            updated = note.read_text(encoding="utf-8")
+            self.assertIn("loom_img_enriched: true", updated)
+            self.assertIn("> [!abstract]- Loom 视觉解析（共 1 张干货图）", updated)
+            self.assertIn("BILL_JSON:", buf.getvalue())
+            bill_str = buf.getvalue().split("BILL_JSON:", 1)[1].strip()
+            bill = json.loads(bill_str)
+            self.assertEqual(bill["decision_in_tokens"], 0)
+            self.assertEqual(bill["cost_usd"]["decision_1"], 0.0)
 
 
 if __name__ == "__main__":

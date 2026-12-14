@@ -2,15 +2,14 @@
 """
 Loom Multimodal Image Enrichment Pipeline (`loom_enrich_images.py`).
 
-Two-stage cost-optimized multimodal pipeline for Obsidian `Clippings/`:
-  Stage 1 (`gemini-decision-1`):
-    - Downscales note images in-memory to 512px thumbnails and asks a single
-      multi-question `POST /v1beta/decisions` call per note (`noul` yes/no)
-      to filter out decorative photos, memes, avatars, and scenery.
+Two-stage multimodal pipeline for Obsidian `Clippings/`:
+  Stage 1 (Local Filter):
+    - Filters local images by file existence, supported image extension,
+      non-empty file size, and minimum pixel dimensions (no `gemini-decision-1` calls).
   Stage 2 (`gemini-flash-lite-latest`):
-    - For kept informational images only, extracts concise structured text/OCR/
-      diagram insights (preserving English terms, code, formulas, numbers) and
-      appends them as a collapsed Obsidian Callout at the bottom of the note:
+    - For kept images, extracts concise structured text/OCR/diagram insights
+      (preserving English terms, code, formulas, numbers) and appends them as a
+      collapsed Obsidian Callout at the bottom of the note:
         `> [!abstract]- Loom 视觉解析（共 N 张干货图）`
     - Marks `loom_img_enriched: true` in frontmatter so notes are never re-processed.
   Stage 3 (`loom-rag` incremental sync):
@@ -18,7 +17,7 @@ Two-stage cost-optimized multimodal pipeline for Obsidian `Clippings/`:
       `gemini-embedding-2` vector index and SQLite FTS5 keyword index.
 
 Usage:
-  /Users/shen/Projects/loom/loom-rag/.venv/bin/python /Users/shen/Projects/loom/scripts/loom_enrich_images.py [--limit N] [--workers 6] [--threshold 0.55] [--no-sync]
+  /Users/shen/Projects/loom/loom-rag/.venv/bin/python /Users/shen/Projects/loom/scripts/loom_enrich_images.py [--limit N] [--workers 6] [--min-side 64] [--no-sync]
 """
 from __future__ import annotations
 
@@ -44,11 +43,11 @@ VAULT_ROOT = Path("/Users/shen/Library/Mobile Documents/iCloud~md~obsidian/Docum
 CLIPPINGS_ROOT = VAULT_ROOT / "Clippings"
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic"}
 
-DECISION_MODEL = "gemini-decision-1"
 VISION_MODEL = "gemini-flash-lite-latest"
+MIN_IMAGE_SIDE = 64
+MIN_IMAGE_BYTES = 1
 
 # Pricing (USD per 1M tokens, paid tier)
-PRICE_DECISION_IN = 0.10
 PRICE_FLASH_LITE_IN = 0.10
 PRICE_FLASH_LITE_OUT = 0.40
 USD_TO_CNY = 7.25
@@ -143,60 +142,48 @@ def http_post_json(url: str, payload: dict[str, Any], headers: dict[str, str], t
     raise last_err or RuntimeError("HTTP request failed")
 
 
-def gate_images_decision1(
-    title: str,
+def get_image_dimensions(img_path: Path) -> tuple[int, int] | None:
+    """Return (width, height) in pixels using PyMuPDF, or None if unreadable."""
+    try:
+        pix = pymupdf.Pixmap(str(img_path))
+        return int(pix.width), int(pix.height)
+    except Exception:
+        pass
+    try:
+        with pymupdf.open(str(img_path)) as doc:
+            if len(doc) == 0:
+                return None
+            rect = doc[0].rect
+            return int(round(rect.width)), int(round(rect.height))
+    except Exception:
+        return None
+
+
+def filter_images_local(
     images: list[tuple[str, Path]],
-    api_key: str,
-    threshold: float = 0.55,
-) -> tuple[list[tuple[str, Path, float]], int]:
-    """Use gemini-decision-1 to filter high-value informational images in batched calls."""
+    min_side: int = MIN_IMAGE_SIDE,
+    min_bytes: int = MIN_IMAGE_BYTES,
+) -> list[tuple[str, Path, float]]:
+    """Filter images locally by existence, extension, file size, and minimum pixel dimensions."""
     kept: list[tuple[str, Path, float]] = []
-    total_in_tokens = 0
-    batch_size = 10
-
-    for start in range(0, len(images), batch_size):
-        batch = images[start : start + batch_size]
-        inputs: list[dict[str, Any]] = [{"type": "text", "text": f"Note title: {title}"}]
-        questions: dict[str, Any] = {}
-        valid_items: list[tuple[str, str, Path]] = []
-
-        for idx, (ref, path) in enumerate(batch, 1):
-            b64 = render_jpeg_b64(path, max_side=512, quality=75)
-            if not b64:
-                continue
-            qkey = f"img_{idx}"
-            inputs.append({"type": "text", "text": f"Image {idx} ({path.name}):"})
-            inputs.append({"type": "image", "data": b64, "mime_type": "image/jpeg"})
-            questions[qkey] = {
-                "type": "noul",
-                "instructions": (
-                    f"Does Image {idx} contain substantive informational content worth indexing in a personal "
-                    "AI/tech/finance/research knowledge base (such as readable text screenshots, diagrams, "
-                    "architecture charts, code, math formulas, tables, data charts, tutorial slides, or "
-                    "informative product UI), rather than merely decorative photos, memes, selfies, portraits, "
-                    "avatars, or generic scenery?"
-                ),
-            }
-            valid_items.append((qkey, ref, path))
-
-        if not questions:
+    for ref, path in images:
+        if not path.exists() or not path.is_file():
             continue
-
-        res = http_post_json(
-            "https://generativelanguage.googleapis.com/v1beta/decisions",
-            {"model": DECISION_MODEL, "input": inputs, "questions": questions},
-            {"Content-Type": "application/json", "x-goog-api-key": api_key},
-            timeout=45,
-        )
-        usage = res.get("usage", {})
-        total_in_tokens += int(usage.get("total_input_tokens", 0))
-        answers = res.get("answers", {})
-        for qkey, ref, path in valid_items:
-            prob = float(answers.get(qkey, {}).get("noul", 0.0))
-            if prob >= threshold:
-                kept.append((ref, path, prob))
-
-    return kept, total_in_tokens
+        if path.suffix.lower() not in IMG_EXTS:
+            continue
+        try:
+            if path.stat().st_size < min_bytes:
+                continue
+        except OSError:
+            continue
+        dims = get_image_dimensions(path)
+        if dims is None:
+            continue
+        w, h = dims
+        if w < min_side or h < min_side:
+            continue
+        kept.append((ref, path, 1.0))
+    return kept
 
 
 def extract_visual_notes_flash(
@@ -324,10 +311,21 @@ def extract_note_images(md_path: Path, vault: Path, img_idx: dict[str, Path]) ->
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Loom multimodal image gating + enrichment pipeline")
+    parser = argparse.ArgumentParser(description="Loom multimodal image local-filter + enrichment pipeline")
     parser.add_argument("--limit", type=int, default=0, help="Max number of notes to process (0 = all)")
     parser.add_argument("--workers", type=int, default=6, help="Concurrent worker threads (default: 6)")
-    parser.add_argument("--threshold", type=float, default=0.55, help="Decision 1 noul threshold (default: 0.55)")
+    parser.add_argument(
+        "--min-side",
+        type=int,
+        default=MIN_IMAGE_SIDE,
+        help=f"Minimum width and height in pixels for local image filter (default: {MIN_IMAGE_SIDE})",
+    )
+    parser.add_argument(
+        "--threshold",
+        type=float,
+        default=0.55,
+        help="Deprecated/ignored (gemini-decision-1 image gating is disabled)",
+    )
     parser.add_argument("--dry-run", action="store_true", help="Scan & count only without API calls or writes")
     parser.add_argument("--no-sync", action="store_true", help="Skip loom-rag incremental sync after enrichment")
     args = parser.parse_args()
@@ -338,7 +336,7 @@ def main() -> None:
         raise SystemExit("Missing gemini_api_key in ~/.config/loom/config.json")
 
     t0 = time.time()
-    print("=== Loom Multimodal Image Enrichment (Decision 1 Gate + Flash Lite Extract) ===")
+    print("=== Loom Multimodal Image Enrichment (Local Filter + Flash Lite Extract) ===")
     img_idx = build_image_index(VAULT_ROOT)
 
     candidates: list[tuple[Path, str, list[tuple[str, Path]]]] = []
@@ -354,8 +352,8 @@ def main() -> None:
     if args.limit > 0:
         candidates = candidates[: args.limit]
 
-    total_imgs_to_gate = sum(len(x[2]) for x in candidates)
-    print(f"  Candidates: {len(candidates)} notes ({total_imgs_to_gate} images) | Already enriched: {skipped_already}")
+    total_imgs_to_filter = sum(len(x[2]) for x in candidates)
+    print(f"  Candidates: {len(candidates)} notes ({total_imgs_to_filter} images) | Already enriched: {skipped_already}")
     if args.dry_run or not candidates:
         return
 
@@ -375,7 +373,7 @@ def main() -> None:
     def process_one(item: tuple[Path, str, list[tuple[str, Path]]]) -> None:
         md, title, imgs = item
         try:
-            kept, d_tok = gate_images_decision1(title, imgs, api_key, threshold=args.threshold)
+            kept = filter_images_local(imgs, min_side=args.min_side)
             v_lines: list[str] = []
             v_in = 0
             v_out = 0
@@ -386,7 +384,6 @@ def main() -> None:
                 stats["notes_processed"] += 1
                 stats["imgs_gated"] += len(imgs)
                 stats["imgs_kept"] += len(kept)
-                stats["decision_in_tokens"] += d_tok
                 stats["vision_in_tokens"] += v_in
                 stats["vision_out_tokens"] += v_out
                 if v_lines:
@@ -395,14 +392,13 @@ def main() -> None:
                     stats["notes_filtered_out"] += 1
                 done = stats["notes_processed"]
                 if done % 50 == 0 or done == len(candidates):
-                    d_usd = (stats["decision_in_tokens"] / 1e6) * PRICE_DECISION_IN
                     v_usd = (stats["vision_in_tokens"] / 1e6) * PRICE_FLASH_LITE_IN + (
                         stats["vision_out_tokens"] / 1e6
                     ) * PRICE_FLASH_LITE_OUT
                     print(
                         f"  [PROGRESS] {done}/{len(candidates)} notes | "
                         f"kept {stats['imgs_kept']}/{stats['imgs_gated']} imgs | "
-                        f"spend ~${d_usd + v_usd:.4f} ({time.time()-t0:.0f}s)",
+                        f"spend ~${v_usd:.4f} ({time.time()-t0:.0f}s)",
                         flush=True,
                     )
         except Exception as e:
@@ -415,7 +411,6 @@ def main() -> None:
         for fut in as_completed(futs):
             fut.result()
 
-    d_usd = (stats["decision_in_tokens"] / 1e6) * PRICE_DECISION_IN
     v_usd = (stats["vision_in_tokens"] / 1e6) * PRICE_FLASH_LITE_IN + (
         stats["vision_out_tokens"] / 1e6
     ) * PRICE_FLASH_LITE_OUT
@@ -436,12 +431,12 @@ def main() -> None:
             f"updated={rag_res['updated']} | new_chunks={rag_res['new_chunks_embedded']} ({rag_res['elapsed_sec']}s)"
         )
 
-    total_usd = d_usd + v_usd + embed_usd
+    total_usd = v_usd + embed_usd
     bill = {
         **stats,
         "elapsed_sec": round(time.time() - t0, 1),
         "cost_usd": {
-            "decision_1": round(d_usd, 4),
+            "decision_1": 0.0,
             "flash_lite_vision": round(v_usd, 4),
             "embedding_2_est": round(embed_usd, 4),
             "total_usd": round(total_usd, 4),

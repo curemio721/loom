@@ -1,3 +1,5 @@
+import inspect
+import json
 import sys
 import tempfile
 import unittest
@@ -11,6 +13,7 @@ if str(RAG_DIR) not in sys.path:
     sys.path.insert(0, str(RAG_DIR))
 
 import rag_engine  # noqa: E402
+import server as rag_server  # noqa: E402
 from rag_engine import ObsidianRAG, is_clipping_promoted, read_frontmatter  # noqa: E402
 
 
@@ -204,6 +207,72 @@ class TestSyncAdmissionAndCleanup(unittest.TestCase):
                         conn.execute("SELECT COUNT(*) FROM chunks_fts").fetchone()[0],
                         conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0],
                     )
+
+
+class TestDefaultRerankDisabled(unittest.TestCase):
+    @staticmethod
+    def _fake_encode_passages(texts: list[str]) -> list[np.ndarray]:
+        vecs = []
+        for i, _ in enumerate(texts):
+            v = np.zeros(8, dtype=np.float32)
+            v[i % 8] = 1.0
+            vecs.append(v)
+        return vecs
+
+    @staticmethod
+    def _fake_encode_query(query: str) -> np.ndarray:
+        v = np.zeros(8, dtype=np.float32)
+        v[0] = 1.0
+        return v
+
+    def test_search_and_mcp_tool_default_rerank_false_without_decision1(self) -> None:
+        self.assertIs(inspect.signature(ObsidianRAG.search).parameters["rerank"].default, False)
+        self.assertIs(inspect.signature(rag_server.search_vault).parameters["rerank"].default, False)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            scope = root / "Clippings"
+            raw = root / "Loom" / "raw"
+            db_path = root / "index.db"
+            (raw / "papers").mkdir(parents=True)
+            scope.mkdir(parents=True)
+
+            (raw / "papers" / "doc1.md").write_text(
+                "---\ntitle: RLHF Paper One\nsource: pdf\n---\n\nPPO and reward modeling.",
+                encoding="utf-8",
+            )
+            (raw / "papers" / "doc2.md").write_text(
+                "---\ntitle: RLHF Paper Two\nsource: pdf\n---\n\nGRPO and policy optimization.",
+                encoding="utf-8",
+            )
+
+            fake_cfg = {
+                "backend": "local",
+                "gemini_api_key": "fake-api-key",
+                "local_model": "BAAI/bge-small-zh-v1.5",
+                "raw_root": str(raw),
+            }
+            with patch.object(rag_engine, "load_rag_config", return_value=fake_cfg):
+                rag = ObsidianRAG(scope_root=scope, db_path=db_path)
+
+            with (
+                patch.object(rag, "_encode_passages", side_effect=self._fake_encode_passages),
+                patch.object(rag, "_encode_query", side_effect=self._fake_encode_query),
+                patch.object(
+                    rag,
+                    "_decision1_rerank",
+                    side_effect=AssertionError("_decision1_rerank must NOT be called by default"),
+                ),
+            ):
+                rag.sync(force=False)
+                res = rag.search("RLHF", auto_sync=False)
+                self.assertEqual(len(res["results"]), 2)
+                self.assertEqual(res["rerank"], {"used": False})
+
+                with patch.object(rag_server, "get_rag", return_value=rag):
+                    mcp_res = json.loads(rag_server.search_vault(query="RLHF"))
+                self.assertEqual(len(mcp_res["results"]), 2)
+                self.assertEqual(mcp_res["rerank"], {"used": False})
 
 
 if __name__ == "__main__":
