@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
 """
-On-demand video transcription for promoted (`star: true` / `#loom`) Obsidian Clippings notes.
+On-demand video transcription for Obsidian `Star/` notes promoted into Loom RAG.
 
 Policy:
-  - Strictly scans ONLY promoted notes (`star: true`, `loom_rag: true`, or `#loom` tag).
-  - Unstarred / unpromoted notes are NEVER downloaded or transcribed.
+  - Strictly scans ONLY the Obsidian `Star/` folder (`VAULT_ROOT / "Star"`).
+    Every `.md` note in `Star/` is treated as promoted regardless of frontmatter `star` property.
+  - Notes outside `Star/` (e.g. `Clippings/`) are NEVER downloaded or transcribed.
   - Detects embedded `<video src="...">` tags as well as YouTube / Bilibili video links.
   - On-demand invokes `gemini-transcribe-1` (via `loom_ingest.transcribe_audio_gemini`),
     writes a collapsed `> [!abstract]- Loom 视频转录` callout into the note, sets
     `loom_video_transcribed: true` in frontmatter, and triggers incremental `loom-rag` sync.
 
 Usage:
-  # Check which starred notes have untranscribed videos (zero network / zero API):
+  # Check which Star/ notes have untranscribed videos (zero network / zero API):
   /Users/shen/Projects/loom/loom-rag/.venv/bin/python scripts/loom_transcribe_starred_videos.py --dry-run
 
-  # Transcribe pending starred video notes and sync into Loom RAG:
+  # Transcribe pending Star/ video notes and sync into Loom RAG:
   /Users/shen/Projects/loom/loom-rag/.venv/bin/python scripts/loom_transcribe_starred_videos.py [--limit N] [--no-sync]
 """
 from __future__ import annotations
@@ -36,13 +37,13 @@ if str(SCRIPTS_DIR) not in sys.path:
 
 from loom_enrich_images import (  # noqa: E402
     RAG_DIR,
+    STAR_ROOT,
     VAULT_ROOT,
     _parse_bool_flag,
-    is_note_promoted,
     parse_frontmatter,
 )
 
-DEFAULT_X_CLIPPINGS_ROOT = VAULT_ROOT / "Clippings" / "X"
+DEFAULT_STAR_ROOT = STAR_ROOT
 CONFIG_PATH = Path.home() / ".config/loom/config.json"
 DEFAULT_COOKIES_FILE = Path.home() / ".config/loom/cookies.txt"
 
@@ -86,16 +87,13 @@ def extract_video_urls(body: str) -> list[str]:
 
 def inspect_note_videos(md_path: Path) -> tuple[str, bool, bool, list[str]]:
     """
-    Inspect a markdown note for on-demand video transcription eligibility.
+    Inspect a markdown note inside `Star/` for on-demand video transcription eligibility.
     Returns `(title, is_promoted, already_transcribed, video_urls)`.
-    Unpromoted notes return `(title, False, False, [])` immediately.
+    All notes in `Star/` are treated as promoted regardless of frontmatter `star` property.
     """
     raw = md_path.read_text(encoding="utf-8", errors="ignore")
     meta, body = parse_frontmatter(raw)
     title = str(meta.get("title") or md_path.stem).strip()
-
-    if not is_note_promoted(meta):
-        return title, False, False, []
 
     already = _parse_bool_flag(meta.get("loom_video_transcribed")) is True
     if "> [!abstract]- Loom 视频转录" in body:
@@ -109,27 +107,28 @@ def inspect_note_videos(md_path: Path) -> tuple[str, bool, bool, list[str]]:
 
 
 def scan_pending_video_notes(
-    root: Path = DEFAULT_X_CLIPPINGS_ROOT,
+    root: Path = DEFAULT_STAR_ROOT,
     vault_root: Path = VAULT_ROOT,
     limit: int = 0,
 ) -> dict[str, Any]:
-    """Scan `root` for promoted (`star: true` / `#loom`) notes with untranscribed videos."""
+    """Scan `root` (Obsidian `Star/`) for notes with untranscribed videos."""
     pending: list[dict[str, Any]] = []
     skipped_unpromoted = 0
     skipped_already = 0
     skipped_no_video = 0
 
-    all_mds = sorted(
-        p
-        for p in root.rglob("*.md")
-        if not any(part.startswith(".") for part in p.relative_to(root).parts)
+    all_mds = (
+        sorted(
+            p
+            for p in root.rglob("*.md")
+            if not any(part.startswith(".") for part in p.relative_to(root).parts)
+        )
+        if root.exists()
+        else []
     )
 
     for md in all_mds:
-        title, promoted, already, urls = inspect_note_videos(md)
-        if not promoted:
-            skipped_unpromoted += 1
-            continue
+        title, _promoted, already, urls = inspect_note_videos(md)
         if already:
             skipped_already += 1
             continue
@@ -242,14 +241,14 @@ def update_markdown_with_transcript(
 
 
 def transcribe_starred_videos(
-    root: Path = DEFAULT_X_CLIPPINGS_ROOT,
+    root: Path = DEFAULT_STAR_ROOT,
     vault_root: Path = VAULT_ROOT,
     limit: int = 0,
     max_videos_per_note: int = 3,
     dry_run: bool = False,
     sync_rag: bool = True,
 ) -> dict[str, Any]:
-    """Scan and optionally transcribe pending promoted (`star: true`) video notes."""
+    """Scan and optionally transcribe pending video notes inside Obsidian `Star/`."""
     scan = scan_pending_video_notes(root=root, vault_root=vault_root, limit=limit)
     result: dict[str, Any] = {
         **scan,
@@ -315,20 +314,21 @@ def transcribe_starred_videos(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="On-demand gemini-transcribe-1 video transcription for promoted (`star: true`) Obsidian notes"
+        description="On-demand gemini-transcribe-1 video transcription for Obsidian Star/ notes"
     )
-    parser.add_argument("--root", type=Path, default=DEFAULT_X_CLIPPINGS_ROOT, help="Clippings directory to scan")
+    parser.add_argument("--root", type=Path, default=None, help="Star directory to scan (default: <vault>/Star)")
     parser.add_argument("--vault", type=Path, default=VAULT_ROOT, help="Obsidian vault root")
     parser.add_argument("--limit", type=int, default=0, help="Max notes to process (0 = all)")
     parser.add_argument("--max-videos-per-note", type=int, default=3, help="Max videos transcribed per note")
-    parser.add_argument("--dry-run", action="store_true", help="Scan & list pending starred video notes only")
+    parser.add_argument("--dry-run", action="store_true", help="Scan & list pending Star/ video notes only")
     parser.add_argument("--no-sync", action="store_true", help="Skip loom-rag incremental sync after transcription")
     args = parser.parse_args()
 
+    scan_root = args.root if args.root is not None else (args.vault / "Star")
     mode = "DRY-RUN" if args.dry_run else "RUN"
-    print(f"=== Loom Starred Video Transcription ({mode}) | Root: {args.root} ===")
+    print(f"=== Loom Starred Video Transcription ({mode}) | Root: {scan_root} ===")
     res = transcribe_starred_videos(
-        root=args.root,
+        root=scan_root,
         vault_root=args.vault,
         limit=args.limit,
         max_videos_per_note=args.max_videos_per_note,
@@ -336,8 +336,8 @@ def main() -> None:
         sync_rag=not args.no_sync,
     )
     print(
-        f"  Pending promoted video notes: {res['pending_count']} | "
-        f"Skipped: unpromoted={res['skipped_unpromoted']}, already={res['skipped_already']}, no_video={res['skipped_no_video']}"
+        f"  Pending Star/ video notes: {res['pending_count']} | "
+        f"Skipped: already={res['skipped_already']}, no_video={res['skipped_no_video']}"
     )
     if args.dry_run:
         for item in res["pending"]:

@@ -195,7 +195,7 @@ class TestXLikesApplySchema(unittest.TestCase):
             tweet_md = out_path.read_text(encoding="utf-8")
             self.assertIn('title: "A & B: Test X Article"\n', tweet_md)
             self.assertIn("read: false\n", tweet_md)
-            self.assertIn("star: false\n", tweet_md)
+            self.assertNotIn("star:", tweet_md)
             self.assertNotIn("priority:", tweet_md)
             self.assertNotIn("status:", tweet_md)
             self.assertNotIn("summary:", tweet_md)
@@ -212,7 +212,7 @@ class TestXLikesApplySchema(unittest.TestCase):
             self.assertIn('title: "A & B: Test X Article"\n', art_md)
             self.assertIn("Article body paragraph one.\n\nArticle body paragraph two.", art_md)
             self.assertIn("read: false\n", art_md)
-            self.assertIn("star: false\n", art_md)
+            self.assertNotIn("star:", art_md)
             self.assertNotIn("priority:", art_md)
             self.assertNotIn("status:", art_md)
             self.assertNotIn("summary:", art_md)
@@ -330,6 +330,8 @@ class TestObsidianBasesNoPriorityDependency(unittest.TestCase):
         for bf in base_files:
             raw = bf.read_text(encoding="utf-8")
             self.assertNotIn("priority", raw, f"{bf.name} still references priority")
+            self.assertNotIn("note.star", raw, f"{bf.name} still references note.star")
+            self.assertNotIn("star == true", raw, f"{bf.name} still filters by star == true")
             data = yaml.safe_load(raw)
             self.assertIsInstance(data, dict)
             views = data.get("views") or []
@@ -613,90 +615,94 @@ class TestLoomEnrichImagesStarOnly(unittest.TestCase):
         self.assertFalse(hasattr(enrich_mod, "extract_visual_notes_flash"))
         self.assertFalse(hasattr(enrich_mod, "gate_images_decision1"))
 
-    def test_export_and_apply_only_for_promoted_notes(self) -> None:
+    def test_export_and_apply_star_folder_and_moved_attachment_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             vault = Path(tmp) / "vault"
+            star = vault / "Star"
             clip = vault / "Clippings" / "X"
-            attach = vault / "Attachments" / "x" / "101"
+            attach_101 = vault / "Attachments" / "x" / "101"
+            attach_202 = vault / "Attachments" / "x" / "202"
+            star.mkdir(parents=True)
             clip.mkdir(parents=True)
-            attach.mkdir(parents=True)
+            attach_101.mkdir(parents=True)
+            attach_202.mkdir(parents=True)
 
-            img1 = attach / "01.png"
-            img2 = attach / "02.png"
-            tiny_badge = attach / "badge.png"
+            img1 = attach_101 / "01.png"
+            img2 = attach_101 / "02.png"
+            other_01 = attach_202 / "01.png"
+            tiny_badge = attach_101 / "badge.png"
             pix_big = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 200, 120), False)
             pix_tiny = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 16, 16), False)
             img1.write_bytes(pix_big.tobytes("png"))
             img2.write_bytes(pix_big.tobytes("png"))
+            other_01.write_bytes(pix_big.tobytes("png"))
             tiny_badge.write_bytes(pix_tiny.tobytes("png"))
 
-            unstarred = clip / "unstarred.md"
-            unstarred.write_text(
+            # Note in Clippings/ even with star: true must NOT be scanned or modified
+            in_clippings = clip / "still_in_clippings.md"
+            in_clippings.write_text(
                 "---\n"
-                'title: "Unstarred"\n'
+                'title: "Still In Clippings"\n'
                 "read: false\n"
-                "star: false\n"
+                "star: true\n"
                 "---\n\n"
                 "![[Attachments/x/101/01.png]]\n",
                 encoding="utf-8",
             )
 
-            starred = clip / "starred.md"
-            starred.write_text(
+            # Note moved from Clippings/X/foo.md -> Star/foo.md with stale ../../Attachments/ relative path
+            # and NO star: true frontmatter property
+            moved_note = star / "moved_from_clippings.md"
+            moved_note.write_text(
                 "---\n"
                 'title: "Starred Architecture"\n'
                 "read: true\n"
-                "star: true\n"
                 "---\n\n"
                 "Body text.\n\n"
-                "![[Attachments/x/101/01.png]]\n"
-                "![[Attachments/x/101/badge.png]]\n",
+                "![](../../Attachments/x/101/01.png)\n"
+                "![[../../Attachments/x/101/badge.png]]\n",
                 encoding="utf-8",
             )
 
-            tagged_loom = clip / "tagged_loom.md"
-            tagged_loom.write_text(
-                "---\n"
-                'title: "Tagged Loom"\n'
-                "star: false\n"
-                "tags:\n"
-                "  - clippings/x\n"
-                "  - loom\n"
-                "---\n\n"
+            # Plain note in Star/ without any frontmatter at all
+            plain_star = star / "plain_star.md"
+            plain_star.write_text(
+                "# Plain Star Note\n\n"
                 "![[Attachments/x/101/02.png]]\n",
                 encoding="utf-8",
             )
 
             export_json = Path(tmp) / "pending.json"
-            payload = enrich_mod.export_pending_json(export_json, clippings_root=vault / "Clippings", vault_root=vault)
+            payload = enrich_mod.export_pending_json(export_json, star_root=star, vault_root=vault)
             self.assertEqual(payload["pending_count"], 2)
             self.assertEqual(payload["pending_images"], 2)
-            self.assertEqual(payload["skipped_unpromoted"], 1)
             exported_paths = {item["note_path"] for item in payload["pending"]}
-            self.assertIn(str(starred), exported_paths)
-            self.assertIn(str(tagged_loom), exported_paths)
-            self.assertNotIn(str(unstarred), exported_paths)
-            # Tiny 16x16 badge icon on starred.md must be filtered out locally
-            starred_entry = next(it for it in payload["pending"] if it["note_path"] == str(starred))
-            self.assertEqual([im["filename"] for im in starred_entry["images"]], ["01.png"])
+            self.assertIn(str(moved_note), exported_paths)
+            self.assertIn(str(plain_star), exported_paths)
+            self.assertNotIn(str(in_clippings), exported_paths)
 
-            # Build Agent visual results JSON (including an unstarred note that must be rejected)
+            # Verify ../../Attachments/x/101/01.png fell back to exact vault/Attachments/x/101/01.png
+            # (not colliding with Attachments/x/202/01.png) and tiny badge was filtered out
+            moved_entry = next(it for it in payload["pending"] if it["note_path"] == str(moved_note))
+            self.assertEqual([im["path"] for im in moved_entry["images"]], [str(img1.resolve())])
+
+            # Build Agent visual results JSON (including a Clippings/ note that must be rejected)
             apply_json = Path(tmp) / "results.json"
             apply_json.write_text(
                 json.dumps(
                     [
                         {
-                            "note_path": str(starred),
+                            "note_path": str(moved_note),
                             "visual_lines": ["- **图 1（`01.png`）**：Transformer Attention 架构图。"],
                             "kept_count": 1,
                         },
                         {
-                            "note_path": str(tagged_loom),
+                            "note_path": str(plain_star),
                             "visual_lines": [],
                             "kept_count": 0,
                         },
                         {
-                            "note_path": str(unstarred),
+                            "note_path": str(in_clippings),
                             "visual_lines": ["- **图 1**：should never be written"],
                             "kept_count": 1,
                         },
@@ -712,60 +718,61 @@ class TestLoomEnrichImagesStarOnly(unittest.TestCase):
             self.assertEqual(stats["notes_marked_empty"], 1)
             self.assertEqual(stats["skipped_unpromoted"], 1)
 
-            starred_txt = starred.read_text(encoding="utf-8")
-            self.assertIn("loom_img_enriched: true\n", starred_txt)
-            self.assertIn("> [!abstract]- Loom 视觉解析（共 1 张干货图）", starred_txt)
-            self.assertIn("Transformer Attention 架构图", starred_txt)
+            moved_txt = moved_note.read_text(encoding="utf-8")
+            self.assertIn("loom_img_enriched: true\n", moved_txt)
+            self.assertIn("> [!abstract]- Loom 视觉解析（共 1 张干货图）", moved_txt)
+            self.assertIn("Transformer Attention 架构图", moved_txt)
 
-            tagged_txt = tagged_loom.read_text(encoding="utf-8")
-            self.assertIn("loom_img_enriched: true\n", tagged_txt)
-            self.assertNotIn("Loom 视觉解析", tagged_txt)
+            plain_txt = plain_star.read_text(encoding="utf-8")
+            self.assertIn("loom_img_enriched: true\n", plain_txt)
+            self.assertNotIn("Loom 视觉解析", plain_txt)
 
-            unstarred_txt = unstarred.read_text(encoding="utf-8")
-            self.assertNotIn("loom_img_enriched", unstarred_txt)
-            self.assertNotIn("should never be written", unstarred_txt)
+            clip_txt = in_clippings.read_text(encoding="utf-8")
+            self.assertNotIn("loom_img_enriched", clip_txt)
+            self.assertNotIn("should never be written", clip_txt)
 
             # Re-scanning should find 0 pending notes now
-            after = enrich_mod.scan_pending_notes(clippings_root=vault / "Clippings", vault_root=vault)
+            after = enrich_mod.scan_pending_notes(star_root=star, vault_root=vault)
             self.assertEqual(after["pending_count"], 0)
             self.assertEqual(after["skipped_already"], 2)
-            self.assertEqual(after["skipped_unpromoted"], 1)
 
 
 class TestStarredVideoTranscription(unittest.TestCase):
-    def test_only_starred_video_notes_trigger_transcribe(self) -> None:
+    def test_only_star_folder_video_notes_trigger_transcribe(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             vault = Path(tmp) / "vault"
+            star_dir = vault / "Star"
             x_dir = vault / "Clippings" / "X"
+            star_dir.mkdir(parents=True)
             x_dir.mkdir(parents=True)
 
-            unstarred_vid = x_dir / "unstarred_vid.md"
-            unstarred_vid.write_text(
+            clippings_vid = x_dir / "clippings_vid.md"
+            clippings_vid.write_text(
                 "---\n"
-                'title: "Unstarred Video"\n'
-                "star: false\n"
+                'title: "Clippings Video"\n'
+                "star: true\n"
                 "has_video: true\n"
                 "---\n\n"
-                '<video src="https://video.twimg.com/unstarred.mp4" controls></video>\n',
+                '<video src="https://video.twimg.com/clippings.mp4" controls></video>\n',
                 encoding="utf-8",
             )
 
-            starred_vid = x_dir / "starred_vid.md"
-            starred_vid.write_text(
+            # Note in Star/ without star: true frontmatter
+            star_vid = star_dir / "star_vid.md"
+            star_vid.write_text(
                 "---\n"
                 'title: "Starred Video"\n'
-                "star: true\n"
+                "read: false\n"
                 "has_video: true\n"
                 "---\n\n"
                 '<video src="https://video.twimg.com/starred.mp4" controls></video>\n',
                 encoding="utf-8",
             )
 
-            # Dry-run must only pick up starred_vid
-            dry = vid_mod.transcribe_starred_videos(root=x_dir, vault_root=vault, dry_run=True, sync_rag=False)
+            # Dry-run on Star/ picks up star_vid and never touches Clippings/X/
+            dry = vid_mod.transcribe_starred_videos(root=star_dir, vault_root=vault, dry_run=True, sync_rag=False)
             self.assertEqual(dry["pending_count"], 1)
-            self.assertEqual(dry["skipped_unpromoted"], 1)
-            self.assertEqual(dry["pending"][0]["note_path"], str(starred_vid))
+            self.assertEqual(dry["pending"][0]["note_path"], str(star_vid))
 
             fake_audio = Path(tmp) / "fake.m4a"
             fake_audio.write_bytes(b"fake-audio")
@@ -781,27 +788,26 @@ class TestStarredVideoTranscription(unittest.TestCase):
                     return_value=("This is a transcribed talk about RLHF.", {"promptTokenCount": 100}),
                 ) as mock_asr,
             ):
-                res = vid_mod.transcribe_starred_videos(root=x_dir, vault_root=vault, dry_run=False, sync_rag=False)
+                res = vid_mod.transcribe_starred_videos(root=star_dir, vault_root=vault, dry_run=False, sync_rag=False)
 
             self.assertEqual(res["notes_transcribed"], 1)
             self.assertEqual(res["videos_transcribed"], 1)
             self.assertEqual(mock_dl.call_count, 1)
             self.assertEqual(mock_asr.call_count, 1)
 
-            starred_txt = starred_vid.read_text(encoding="utf-8")
-            self.assertIn("loom_video_transcribed: true\n", starred_txt)
-            self.assertIn("> [!abstract]- Loom 视频转录（gemini-transcribe-1 · 共 1 段）", starred_txt)
-            self.assertIn("This is a transcribed talk about RLHF.", starred_txt)
+            star_txt = star_vid.read_text(encoding="utf-8")
+            self.assertIn("loom_video_transcribed: true\n", star_txt)
+            self.assertIn("> [!abstract]- Loom 视频转录（gemini-transcribe-1 · 共 1 段）", star_txt)
+            self.assertIn("This is a transcribed talk about RLHF.", star_txt)
 
-            unstarred_txt = unstarred_vid.read_text(encoding="utf-8")
-            self.assertNotIn("loom_video_transcribed", unstarred_txt)
-            self.assertNotIn("Loom 视频转录", unstarred_txt)
+            clip_txt = clippings_vid.read_text(encoding="utf-8")
+            self.assertNotIn("loom_video_transcribed", clip_txt)
+            self.assertNotIn("Loom 视频转录", clip_txt)
 
             # Second scan is idempotent
-            after = vid_mod.scan_pending_video_notes(root=x_dir, vault_root=vault)
+            after = vid_mod.scan_pending_video_notes(root=star_dir, vault_root=vault)
             self.assertEqual(after["pending_count"], 0)
             self.assertEqual(after["skipped_already"], 1)
-            self.assertEqual(after["skipped_unpromoted"], 1)
 
 
 class TestCleanClippingsPriorityAndXTitles(unittest.TestCase):
@@ -1140,9 +1146,9 @@ class TestImageEnrichmentWithoutDecision1(unittest.TestCase):
     def test_cli_export_and_apply_work_without_api_keys(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             vault = Path(tmp) / "vault"
-            clippings = vault / "Clippings" / "Web"
+            star_dir = vault / "Star"
             attach = vault / "Attachments"
-            clippings.mkdir(parents=True)
+            star_dir.mkdir(parents=True)
             attach.mkdir(parents=True)
 
             good_img = attach / "arch.png"
@@ -1150,9 +1156,9 @@ class TestImageEnrichmentWithoutDecision1(unittest.TestCase):
             self._write_png(good_img, 256, 128)
             self._write_png(tiny_img, 16, 16)
 
-            note = clippings / "2026-12-14 - visual.md"
+            note = star_dir / "2026-12-14 - visual.md"
             note.write_text(
-                "---\ntitle: Visual Note\nstar: true\n---\n\n![[arch.png]]\n![[badge.png]]\n",
+                "---\ntitle: Visual Note\nread: false\n---\n\n![[arch.png]]\n![[badge.png]]\n",
                 encoding="utf-8",
             )
 
@@ -1168,8 +1174,6 @@ class TestImageEnrichmentWithoutDecision1(unittest.TestCase):
                         "loom_enrich_images.py",
                         "--vault",
                         str(vault),
-                        "--root",
-                        str(vault / "Clippings"),
                         "--export-pending",
                         str(pending_json),
                     ],

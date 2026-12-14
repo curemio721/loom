@@ -383,7 +383,7 @@ class TestXFetchAndApplyIntegration(unittest.TestCase):
             art_md = art_path.read_text(encoding="utf-8")
             self.assertIn("has_video: true\n", art_md)
             self.assertIn("read: false\n", art_md)
-            self.assertIn("star: false\n", art_md)
+            self.assertNotIn("star:", art_md)
             self.assertNotIn("status:", art_md)
             self.assertNotIn("summary:", art_md)
             self.assertIn("```bash\nbrew install orca\n```", art_md)

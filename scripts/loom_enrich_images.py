@@ -3,25 +3,29 @@
 Loom Multimodal Image Enrichment Pipeline (`loom_enrich_images.py`).
 
 Zero-API, two-stage workflow designed for Antigravity Agent (Ultra quota):
-  - Scope is strictly limited to Obsidian `Clippings/` notes promoted into Loom RAG
-    (`star: true`, or legacy `loom_rag`/`loom`/`in_loom: true` / `#loom` tags).
-    Unstarred / unpromoted Obsidian notes are always skipped.
+  - Scope is strictly limited to Obsidian `Star/` folder (`VAULT_ROOT / "Star"`).
+    Every `.md` note moved into `Star/` is treated as promoted into Loom RAG;
+    notes outside `Star/` (e.g. `Clippings/`) are never scanned or modified.
+  - Resolves local image paths with moved-note fallback: checks current relative path
+    and vault-relative path first, then falls back to `VAULT_ROOT / "Attachments/..."`
+    when relative prefixes like `../../Attachments/...` break after moving from
+    `Clippings/X/foo.md` to `Star/foo.md`.
   - Filters local images by file existence, supported extension, non-empty size,
     and minimum pixel dimensions (`--min-side`, default 64px).
   - Completely removes all external Vision/Decision API calls (no `gemini-decision-1`,
     no `gemini-flash-lite-latest`).
 
-Stage 1 — Export pending promoted notes & valid local image paths:
+Stage 1 — Export pending `Star/` notes & valid local image paths:
   python3 scripts/loom_enrich_images.py --export-pending /tmp/loom_pending_images.json [--limit N] [--min-side 64]
 
-Stage 2 — Apply Agent-transcribed visual notes back to Obsidian & sync Loom RAG:
+Stage 2 — Apply Agent-transcribed visual notes back to Obsidian `Star/` & sync Loom RAG:
   python3 scripts/loom_enrich_images.py --apply-json /tmp/loom_visual_results.json [--no-sync]
 
 Input JSON formats accepted by `--apply-json`:
   1. List of objects:
      [
        {
-         "note_path": "/abs/path/to/note.md",
+         "note_path": "/abs/path/to/Star/note.md",
          "visual_lines": ["- **图 1（`01.png`）**：..."],
          "kept_count": 1
        }
@@ -40,6 +44,7 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 import pymupdf
 import yaml
@@ -47,10 +52,12 @@ import yaml
 LOOM_REPO = Path(__file__).resolve().parent.parent
 RAG_DIR = LOOM_REPO / "loom-rag"
 VAULT_ROOT = Path("/Users/shen/Library/Mobile Documents/iCloud~md~obsidian/Documents/markdown")
+STAR_ROOT = VAULT_ROOT / "Star"
 CLIPPINGS_ROOT = VAULT_ROOT / "Clippings"
 IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".heic"}
 MIN_IMAGE_SIDE = 64
 MIN_IMAGE_BYTES = 1
+_ATTACHMENTS_REL_RE = re.compile(r"(?:^|/)Attachments/(.+)$", re.IGNORECASE)
 
 
 def _parse_bool_flag(val: Any) -> bool | None:
@@ -119,10 +126,19 @@ def is_note_promoted(meta: dict[str, Any]) -> bool:
     return False
 
 
+def is_in_star_folder(md_path: Path, star_root: Path) -> bool:
+    """Return True if `md_path` resides inside `star_root`."""
+    try:
+        md_path.resolve().relative_to(star_root.resolve())
+        return True
+    except ValueError:
+        return False
+
+
 def build_image_index(vault: Path) -> dict[str, Path]:
     """Map both vault-relative POSIX paths and basenames to local image files."""
     idx: dict[str, Path] = {}
-    for root_dir in [vault / "Attachments", vault / "Clippings"]:
+    for root_dir in [vault / "Attachments", vault / "Star", vault / "Clippings"]:
         if not root_dir.exists():
             continue
         for fp in root_dir.rglob("*"):
@@ -137,20 +153,43 @@ def build_image_index(vault: Path) -> dict[str, Path]:
 
 def resolve_image_path(ref: str, md_path: Path, vault: Path, img_idx: dict[str, Path]) -> Path | None:
     clean = ref.strip().split("|")[0].split("#")[0].strip()
-    if not clean or clean.startswith("http"):
+    if not clean or clean.startswith(("http://", "https://")):
         return None
-    if Path(clean).suffix.lower() not in IMG_EXTS:
+    variants = [clean]
+    decoded = unquote(clean)
+    if decoded != clean:
+        variants.append(decoded)
+
+    if not any(Path(v).suffix.lower() in IMG_EXTS for v in variants):
         return None
-    for cand in (
-        vault / clean,
-        md_path.parent / clean,
-        img_idx.get(clean),
-        img_idx.get(clean.lower()),
-        img_idx.get(Path(clean).name),
-        img_idx.get(Path(clean).name.lower()),
-    ):
-        if cand is not None and cand.exists() and cand.is_file():
-            return cand
+
+    for v in variants:
+        norm = v.replace("\\", "/")
+        candidates: list[Path | None] = [
+            md_path.parent / norm,
+            vault / norm.lstrip("/"),
+        ]
+        # Fallback for notes moved across folder depths (e.g. Clippings/X/foo.md -> Star/foo.md
+        # where ../../Attachments/... no longer resolves from Star/).
+        m_att = _ATTACHMENTS_REL_RE.search(norm)
+        if m_att:
+            att_sub = m_att.group(1).lstrip("/")
+            candidates.append(vault / "Attachments" / att_sub)
+            att_rel = f"Attachments/{att_sub}"
+            candidates.append(img_idx.get(att_rel))
+            candidates.append(img_idx.get(att_rel.lower()))
+
+        candidates.extend(
+            [
+                img_idx.get(norm),
+                img_idx.get(norm.lower()),
+                img_idx.get(Path(norm).name),
+                img_idx.get(Path(norm).name.lower()),
+            ]
+        )
+        for cand in candidates:
+            if cand is not None and cand.exists() and cand.is_file():
+                return cand.resolve()
     return None
 
 
@@ -202,16 +241,13 @@ def extract_note_images(
     md_path: Path, vault: Path, img_idx: dict[str, Path]
 ) -> tuple[str, bool, bool, list[tuple[str, Path]]]:
     """
-    Inspect a single markdown note.
+    Inspect a single markdown note inside `Star/`.
     Returns `(title, is_promoted, already_enriched, resolved_images)`.
-    Unpromoted notes return `(title, False, False, [])` immediately.
+    All notes in `Star/` are treated as promoted regardless of frontmatter `star` property.
     """
     raw = md_path.read_text(encoding="utf-8", errors="ignore")
     meta, body = parse_frontmatter(raw)
     title = str(meta.get("title") or md_path.stem).strip()
-
-    if not is_note_promoted(meta):
-        return title, False, False, []
 
     already = _parse_bool_flag(meta.get("loom_img_enriched")) is True
     if "> [!abstract]- Loom 视觉解析" in body:
@@ -234,29 +270,32 @@ def extract_note_images(
 
 
 def scan_pending_notes(
-    clippings_root: Path = CLIPPINGS_ROOT,
+    star_root: Path = STAR_ROOT,
     vault_root: Path = VAULT_ROOT,
     limit: int = 0,
     min_side: int = MIN_IMAGE_SIDE,
+    clippings_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Scan `clippings_root` for promoted (`star: true` / `#loom`) notes with valid unenriched local images."""
+    """Scan `star_root` (Obsidian `Star/`) for notes with valid unenriched local images."""
+    scan_root = clippings_root if clippings_root is not None else star_root
     img_idx = build_image_index(vault_root)
     pending: list[dict[str, Any]] = []
     skipped_unpromoted = 0
     skipped_already = 0
     skipped_no_images = 0
 
-    all_mds = sorted(
-        p
-        for p in clippings_root.rglob("*.md")
-        if not any(part.startswith(".") for part in p.relative_to(clippings_root).parts)
+    all_mds = (
+        sorted(
+            p
+            for p in scan_root.rglob("*.md")
+            if not any(part.startswith(".") for part in p.relative_to(scan_root).parts)
+        )
+        if scan_root.exists()
+        else []
     )
 
     for md in all_mds:
-        title, promoted, already, imgs = extract_note_images(md, vault_root, img_idx)
-        if not promoted:
-            skipped_unpromoted += 1
-            continue
+        title, _promoted, already, imgs = extract_note_images(md, vault_root, img_idx)
         if already:
             skipped_already += 1
             continue
@@ -292,7 +331,7 @@ def scan_pending_notes(
     return {
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "vault_root": str(vault_root),
-        "clippings_root": str(clippings_root),
+        "star_root": str(scan_root),
         "total_scanned": len(all_mds),
         "skipped_unpromoted": skipped_unpromoted,
         "skipped_already": skipped_already,
@@ -305,17 +344,19 @@ def scan_pending_notes(
 
 def export_pending_json(
     out_path: Path,
-    clippings_root: Path = CLIPPINGS_ROOT,
+    star_root: Path = STAR_ROOT,
     vault_root: Path = VAULT_ROOT,
     limit: int = 0,
     min_side: int = MIN_IMAGE_SIDE,
+    clippings_root: Path | None = None,
 ) -> dict[str, Any]:
-    """Export pending promoted notes & valid local image paths to JSON for Agent visual parsing."""
+    """Export pending `Star/` notes & valid local image paths to JSON for Agent visual parsing."""
     payload = scan_pending_notes(
-        clippings_root=clippings_root,
+        star_root=star_root,
         vault_root=vault_root,
         limit=limit,
         min_side=min_side,
+        clippings_root=clippings_root,
     )
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -407,11 +448,13 @@ def _normalize_apply_entries(data: Any, vault_root: Path) -> list[dict[str, Any]
 def apply_enrichment_json(
     json_path: Path,
     vault_root: Path = VAULT_ROOT,
+    star_root: Path | None = None,
     sync_rag: bool = True,
 ) -> dict[str, Any]:
-    """Apply Agent-generated visual enrichment JSON back to promoted Obsidian notes."""
+    """Apply Agent-generated visual enrichment JSON back to Obsidian `Star/` notes."""
     data = json.loads(json_path.read_text(encoding="utf-8"))
     entries = _normalize_apply_entries(data, vault_root)
+    effective_star_root = star_root if star_root is not None else (vault_root / "Star")
 
     stats: dict[str, Any] = {
         "total_items": len(entries),
@@ -430,11 +473,9 @@ def apply_enrichment_json(
             print(f"  [WARN] Note not found, skipping: {md_path}")
             continue
 
-        raw = md_path.read_text(encoding="utf-8", errors="ignore")
-        meta, _ = parse_frontmatter(raw)
-        if not is_note_promoted(meta):
+        if not is_in_star_folder(md_path, effective_star_root):
             stats["skipped_unpromoted"] += 1
-            print(f"  [SKIP] Note is not promoted (star: true / #loom): {md_path.name}")
+            print(f"  [SKIP] Note is outside Star/ folder: {md_path.name}")
             continue
 
         visual_lines = [ln.strip() for ln in entry["visual_lines"] if isinstance(ln, str) and ln.strip()]
@@ -465,21 +506,21 @@ def apply_enrichment_json(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Loom star-only two-stage image enrichment (for Antigravity Agent, zero Vision API)"
+        description="Loom Star/-folder two-stage image enrichment (for Antigravity Agent, zero Vision API)"
     )
     parser.add_argument(
         "--export-pending",
         type=Path,
         default=None,
-        help="Export pending promoted (`star: true` / `#loom`) notes and local image paths to JSON",
+        help="Export pending Obsidian Star/ notes and local image paths to JSON",
     )
     parser.add_argument(
         "--apply-json",
         type=Path,
         default=None,
-        help="Apply Agent-transcribed visual notes from JSON back into Obsidian notes",
+        help="Apply Agent-transcribed visual notes from JSON back into Obsidian Star/ notes",
     )
-    parser.add_argument("--root", type=Path, default=CLIPPINGS_ROOT, help="Clippings root directory")
+    parser.add_argument("--root", type=Path, default=None, help="Star directory to scan (default: <vault>/Star)")
     parser.add_argument("--vault", type=Path, default=VAULT_ROOT, help="Obsidian vault root directory")
     parser.add_argument("--limit", type=int, default=0, help="Max pending notes to export (0 = all)")
     parser.add_argument(
@@ -488,18 +529,21 @@ def main() -> None:
         default=MIN_IMAGE_SIDE,
         help=f"Minimum width and height in pixels for local image filter (default: {MIN_IMAGE_SIDE})",
     )
-    parser.add_argument("--dry-run", action="store_true", help="Scan & report pending promoted notes only")
+    parser.add_argument("--dry-run", action="store_true", help="Scan & report pending Star/ notes only")
     parser.add_argument("--no-sync", action="store_true", help="Skip loom-rag incremental sync after --apply-json")
     args = parser.parse_args()
 
     if args.export_pending and args.apply_json:
         raise SystemExit("Please specify either --export-pending or --apply-json, not both.")
 
+    star_root = args.root if args.root is not None else (args.vault / "Star")
+
     if args.apply_json:
         print("=== Loom Image Enrichment (Apply Agent Results) ===")
         stats = apply_enrichment_json(
             args.apply_json.expanduser(),
             vault_root=args.vault,
+            star_root=star_root,
             sync_rag=not args.no_sync,
         )
         print(
@@ -510,30 +554,30 @@ def main() -> None:
         return
 
     if args.export_pending and not args.dry_run:
-        print("=== Loom Image Enrichment (Export Pending Starred Notes) ===")
+        print("=== Loom Image Enrichment (Export Pending Star/ Notes) ===")
         payload = export_pending_json(
             args.export_pending.expanduser(),
-            clippings_root=args.root,
+            star_root=star_root,
             vault_root=args.vault,
             limit=args.limit,
             min_side=args.min_side,
         )
         print(
-            f"  Exported {payload['pending_count']} promoted notes ({payload['pending_images']} images) -> {args.export_pending}\n"
-            f"  Skipped: unpromoted={payload['skipped_unpromoted']}, already_enriched={payload['skipped_already']}, no_images={payload['skipped_no_images']}"
+            f"  Exported {payload['pending_count']} Star/ notes ({payload['pending_images']} images) -> {args.export_pending}\n"
+            f"  Skipped: already_enriched={payload['skipped_already']}, no_images={payload['skipped_no_images']}"
         )
         return
 
-    print("=== Loom Image Enrichment (Scan Starred Notes Only · Zero Vision API) ===")
+    print("=== Loom Image Enrichment (Scan Star/ Notes Only · Zero Vision API) ===")
     payload = scan_pending_notes(
-        clippings_root=args.root,
+        star_root=star_root,
         vault_root=args.vault,
         limit=args.limit,
         min_side=args.min_side,
     )
     print(
-        f"  Pending promoted notes: {payload['pending_count']} ({payload['pending_images']} images)\n"
-        f"  Skipped: unpromoted={payload['skipped_unpromoted']}, already_enriched={payload['skipped_already']}, no_images={payload['skipped_no_images']}"
+        f"  Pending Star/ notes: {payload['pending_count']} ({payload['pending_images']} images)\n"
+        f"  Skipped: already_enriched={payload['skipped_already']}, no_images={payload['skipped_no_images']}"
     )
 
 

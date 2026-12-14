@@ -95,40 +95,42 @@ class TestSyncAdmissionAndCleanup(unittest.TestCase):
         with patch.object(rag_engine, "load_rag_config", return_value=fake_cfg):
             return ObsidianRAG(scope_root=scope_root, db_path=db_path)
 
-    def test_sync_decouples_clippings_and_cleans_stale_docs(self) -> None:
+    def test_sync_scans_star_folder_ignores_clippings_and_cleans_stale_docs(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            scope = root / "Clippings"
+            star = root / "Star"
+            clippings = root / "Clippings"
             raw = root / "Loom" / "raw"
             db_path = root / "index.db"
 
-            (scope / "X").mkdir(parents=True)
-            (scope / "Xiaohongshu").mkdir(parents=True)
-            (scope / "Others").mkdir(parents=True)
+            star.mkdir(parents=True)
+            (star / "AI").mkdir(parents=True)
+            (clippings / "X").mkdir(parents=True)
+            (clippings / "Others").mkdir(parents=True)
             (raw / "rl-alignment").mkdir(parents=True)
             (raw / "youtube_raw").mkdir(parents=True)
 
-            # Unpromoted Clippings notes (should be skipped)
-            unpromoted_x = scope / "X" / "2026-12-01 - random tweet.md"
-            unpromoted_x.write_text(
-                "---\ntitle: Random Tweet\nsource: x\ntags:\n  - ai\n---\n\nShort social media post about RLHF.",
+            # Clippings notes MUST be ignored even if they carry star: true / loom_rag: true / #loom
+            clipping_starred = clippings / "X" / "2026-12-01 - starred in clippings.md"
+            clipping_starred.write_text(
+                "---\ntitle: Starred In Clippings\nsource: x\nstar: true\nloom_rag: true\ntags:\n  - loom\n---\n\nShould NOT be indexed.",
                 encoding="utf-8",
             )
-            unpromoted_xhs = scope / "Xiaohongshu" / "2026-12-02 - lifestyle.md"
-            unpromoted_xhs.write_text(
-                "---\ntitle: Coffee Shop\nsource: xiaohongshu\n---\n\nNice cafe in Shanghai.",
+            clipping_plain = clippings / "Others" / "2026-12-02 - plain clipping.md"
+            clipping_plain.write_text(
+                "---\ntitle: Plain Clipping\nsource: web\n---\n\nAlso should NOT be indexed.",
                 encoding="utf-8",
             )
 
-            # Promoted Clippings notes (should be indexed)
-            promoted_flag = scope / "Others" / "2026-12-03 - deep dive.md"
-            promoted_flag.write_text(
-                "---\ntitle: RLHF Deep Dive\nsource: web\nloom_rag: true\n---\n\nDetailed derivation of PPO.",
+            # Star/ notes MUST ALL be indexed regardless of frontmatter star/loom flags or tags
+            star_plain = star / "2026-12-03 - deep dive.md"
+            star_plain.write_text(
+                "---\ntitle: RLHF Deep Dive\nsource: web\nread: false\n---\n\nDetailed derivation of PPO.",
                 encoding="utf-8",
             )
-            promoted_tag = scope / "X" / "2026-12-04 - curated thread.md"
-            promoted_tag.write_text(
-                "---\ntitle: Curated Systems Thread\nsource: x-article\ntags:\n  - systems\n  - loom\n---\n\nGPU memory hierarchy.",
+            star_nested = star / "AI" / "2026-12-04 - curated thread.md"
+            star_nested.write_text(
+                "# Curated Systems Thread\n\nGPU memory hierarchy without frontmatter.",
                 encoding="utf-8",
             )
 
@@ -141,23 +143,23 @@ class TestSyncAdmissionAndCleanup(unittest.TestCase):
             (raw / "CATALOG.md").write_text("---\ntitle: Catalog\n---\n\nCatalog", encoding="utf-8")
             (raw / "youtube_raw" / "ignored.md").write_text("# Ignored", encoding="utf-8")
 
-            rag = self._make_rag(scope, raw, db_path)
+            rag = self._make_rag(star, raw, db_path)
 
-            # Simulate pre-existing stale unpromoted Clippings doc in index.db before decoupling
+            # Simulate pre-existing stale Clippings doc in index.db from before Star/ migration
             with rag._connect() as conn:
                 cur = conn.execute(
                     "INSERT INTO docs(rel_path, abs_path, subfolder, mtime_ns, file_size, title, source) "
                     "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    ("X/2026-12-01 - random tweet.md", str(unpromoted_x), "X", 1, 10, "Random Tweet", "x"),
+                    ("X/2026-12-01 - starred in clippings.md", str(clipping_starred), "X", 1, 10, "Starred In Clippings", "x"),
                 )
                 stale_doc_id = cur.lastrowid
                 vec = np.ones(8, dtype=np.float32) / np.sqrt(8.0)
                 ccur = conn.execute(
                     "INSERT INTO chunks(doc_id, chunk_idx, text, display, embedding) VALUES (?, ?, ?, ?, ?)",
-                    (stale_doc_id, 0, "Random Tweet RLHF", "Random Tweet RLHF", vec.tobytes()),
+                    (stale_doc_id, 0, "Starred In Clippings RLHF", "Starred In Clippings RLHF", vec.tobytes()),
                 )
                 stale_cid = ccur.lastrowid
-                conn.execute("INSERT INTO chunks_fts(rowid, tokens) VALUES (?, ?)", (stale_cid, "random tweet rlhf"))
+                conn.execute("INSERT INTO chunks_fts(rowid, tokens) VALUES (?, ?)", (stale_cid, "starred in clippings rlhf"))
 
             with patch.object(rag, "_encode_passages", side_effect=self._fake_encode_passages), \
                  patch.object(rag, "_encode_query", side_effect=self._fake_encode_query):
@@ -171,8 +173,8 @@ class TestSyncAdmissionAndCleanup(unittest.TestCase):
                     self.assertEqual(
                         rels,
                         {
-                            "Others/2026-12-03 - deep dive.md",
-                            "X/2026-12-04 - curated thread.md",
+                            "Star/2026-12-03 - deep dive.md",
+                            "Star/AI/2026-12-04 - curated thread.md",
                             "raw/rl-alignment/pdf-grpo-paper.md",
                         },
                     )
@@ -180,17 +182,47 @@ class TestSyncAdmissionAndCleanup(unittest.TestCase):
                     chunk_count = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
                     self.assertEqual(fts_count, chunk_count)
 
-                # Search should not return the unpromoted tweet
+                # Search returns Star/ note and never returns Clippings/ note
                 search_res = rag.search("RLHF", auto_sync=False)
                 returned_rels = {r["rel_path"] for r in search_res["results"]}
-                self.assertNotIn("X/2026-12-01 - random tweet.md", returned_rels)
-                self.assertIn("Others/2026-12-03 - deep dive.md", returned_rels)
+                self.assertNotIn("X/2026-12-01 - starred in clippings.md", returned_rels)
+                self.assertIn("Star/2026-12-03 - deep dive.md", returned_rels)
 
-                # Demote a previously promoted note -> incremental sync must remove it cleanly
-                promoted_flag.write_text(
-                    "---\ntitle: RLHF Deep Dive\nsource: web\nloom_rag: false\n---\n\nDetailed derivation of PPO.",
-                    encoding="utf-8",
-                )
+                # list_notes(subfolder="Star") and stats() reflect Star/ root
+                star_notes = rag.list_notes(subfolder="Star")
+                self.assertEqual(len(star_notes), 2)
+                st = rag.stats()
+                self.assertEqual(st["star_root"], str(star))
+                self.assertEqual(st["clippings_root"], str(clippings))
+                self.assertEqual(st["total_docs"], 3)
+
+                # read_note supports Star/, Clippings/, raw/, and blocks traversal outside allowed roots
+                r_star = rag.read_note("Star/2026-12-03 - deep dive.md")
+                self.assertEqual(r_star["rel_path"], "Star/2026-12-03 - deep dive.md")
+                self.assertIn("Detailed derivation of PPO.", r_star["content"])
+
+                r_star_bare = rag.read_note("2026-12-03 - deep dive.md")
+                self.assertEqual(r_star_bare["rel_path"], "Star/2026-12-03 - deep dive.md")
+
+                r_clip = rag.read_note("Clippings/X/2026-12-01 - starred in clippings.md")
+                self.assertEqual(r_clip["rel_path"], "Clippings/X/2026-12-01 - starred in clippings.md")
+                self.assertIn("Should NOT be indexed.", r_clip["content"])
+
+                r_clip_bare = rag.read_note("X/2026-12-01 - starred in clippings.md")
+                self.assertEqual(r_clip_bare["rel_path"], "Clippings/X/2026-12-01 - starred in clippings.md")
+
+                r_raw = rag.read_note("raw/rl-alignment/pdf-grpo-paper.md")
+                self.assertEqual(r_raw["rel_path"], "raw/rl-alignment/pdf-grpo-paper.md")
+
+                secret = root / "secret.md"
+                secret.write_text("top secret", encoding="utf-8")
+                r_denied_rel = rag.read_note("../secret.md")
+                self.assertIn("Access denied", r_denied_rel.get("error", ""))
+                r_denied_abs = rag.read_note(str(secret))
+                self.assertIn("Access denied", r_denied_abs.get("error", ""))
+
+                # Removing a note from Star/ -> incremental sync removes it cleanly
+                star_plain.unlink()
                 res2 = rag.sync(force=False)
                 self.assertEqual(res2["total_docs"], 2)
                 self.assertEqual(res2["deleted"], 1)
@@ -199,7 +231,7 @@ class TestSyncAdmissionAndCleanup(unittest.TestCase):
                     self.assertEqual(
                         rels2,
                         {
-                            "X/2026-12-04 - curated thread.md",
+                            "Star/AI/2026-12-04 - curated thread.md",
                             "raw/rl-alignment/pdf-grpo-paper.md",
                         },
                     )

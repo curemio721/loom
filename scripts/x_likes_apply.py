@@ -512,7 +512,6 @@ def write_article(tweet: dict, ai: dict) -> dict | None:
         f"saved: {saved}",
         f"category: {yaml_quote(category)}",
         "read: false",
-        "star: false",
         f"has_video: {'true' if has_video else 'false'}",
     ]
     if cover_line:
@@ -652,7 +651,6 @@ def write_tweet(tweet: dict, ai: dict) -> tuple[Path, list[str]]:
         f"saved: {saved}",
         f"category: {yaml_quote(category)}",
         "read: false",
-        "star: false",
         f"has_video: {'true' if has_video else 'false'}",
     ]
     if cover_val:

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Loom RAG MCP Server exposing Obsidian Clippings + iCloud Loom Raw Hybrid RAG (Strictly Read-Only on Vault).
+Loom RAG MCP Server exposing Obsidian Star/ + iCloud Loom Raw Hybrid RAG (Strictly Read-Only on Vault).
 """
 import json
 from typing import Optional
@@ -41,13 +41,13 @@ def search_vault(
 ) -> str:
     """
     Hybrid search (Gemini Embedding 2 + SQLite FTS5 + RRF, with optional Gemini Decision 1 reranking)
-    over Loom RAG (iCloud Loom/raw/ + promoted Obsidian Clippings/).
+    over Loom RAG (iCloud Loom/raw/ + Obsidian Star/).
     Args:
         query: Natural language question or keywords (Chinese or English).
         top_k: Number of results to return (default 8, max 20).
-        source: Filter by source: 'pdf', 'youtube', 'bilibili', 'x', 'x-article', 'xiaohongshu', 'wechat', 'web'.
+        source: Filter by source: 'pdf', 'youtube', 'bilibili', 'x', 'x-article', 'xiaohongshu', 'wechat', 'web', 'star'.
         category: Filter by category (e.g. 'AI与Agent', 'AI科研', 'AI开发与开源', '投资与交易').
-        subfolder: Filter by subfolder under Loom/raw/ or promoted Clippings/.
+        subfolder: Filter by top-level subfolder ('Star' or 'raw').
         min_priority: Minimum priority score (1-10), e.g. 8 for high-priority notes.
         status: Filter by reading status ('unread', 'read', 'skipped').
         has_video: Filter by whether the note contains video (true/false).
@@ -75,9 +75,9 @@ def search_vault(
 @mcp.tool()
 def read_note(rel_path: str) -> str:
     """
-    Read the full markdown content of a note inside Obsidian Clippings/ (read-only).
+    Read the full markdown content of a note inside Obsidian Star/, Clippings/, or Loom/raw/ (read-only).
     Args:
-        rel_path: Relative path under Clippings/ (e.g. 'X/2026-12-08 - xxx.md') or absolute path.
+        rel_path: Relative path under Star/ (e.g. 'Star/2026-12-08 - xxx.md'), Clippings/ (e.g. 'Clippings/X/xxx.md'), raw/, or absolute path.
     """
     res = get_rag().read_note(rel_path)
     return json.dumps(res, ensure_ascii=False, indent=2)
@@ -96,7 +96,7 @@ def list_notes(
     limit: int = 30,
 ) -> str:
     """
-    List and filter notes in Obsidian Clippings/ by structured metadata.
+    List and filter indexed notes in Loom RAG (Obsidian Star/ + Loom/raw/) by structured metadata.
     Args:
         sort_by: 'published' (newest first) or 'priority' (highest score first).
         limit: Max notes to return (default 30, max 100).
@@ -117,14 +117,14 @@ def list_notes(
 
 @mcp.tool()
 def get_vault_stats() -> str:
-    """Return statistics of the indexed Loom RAG knowledge base (Loom/raw/ + promoted Clippings/)."""
+    """Return statistics of the indexed Loom RAG knowledge base (Loom/raw/ + Obsidian Star/)."""
     return json.dumps(get_rag().stats(), ensure_ascii=False, indent=2)
 
 
 @mcp.tool()
 def sync_index(force: bool = False) -> str:
     """
-    Sync the local RAG index with Loom/raw/ and promoted Obsidian Clippings/ (auto-detects added, modified, deleted, and unpromoted notes).
+    Sync the local RAG index with Loom/raw/ and Obsidian Star/ (auto-detects added, modified, and deleted notes).
     Args:
         force: If true, rebuild the entire index from scratch.
     """

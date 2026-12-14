@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-Local Hybrid RAG Engine for Obsidian Clippings (Read-Only on Vault).
-- Vector search via local ONNX multilingual embeddings (fastembed + numpy)
+Local Hybrid RAG Engine for Obsidian Star/ + iCloud Loom/raw/ (Read-Only on Vault).
+- Vector search via Gemini Embedding 2 or local ONNX multilingual embeddings (fastembed + numpy)
 - Keyword search via SQLite FTS5 + jieba Chinese/English tokenization
 - Reciprocal Rank Fusion (RRF) + Frontmatter metadata filtering
 - Incremental sync (auto-detects added, modified, and deleted notes)
@@ -34,7 +34,17 @@ import numpy as np
 jieba.setLogLevel(logging.WARNING)
 
 DEFAULT_VAULT = Path("/Users/shen/Library/Mobile Documents/iCloud~md~obsidian/Documents/markdown")
-DEFAULT_SCOPE = Path(os.environ.get("LOOM_SCOPE_ROOT", os.environ.get("OBSIDIAN_RAG_ROOT", str(DEFAULT_VAULT / "Clippings"))))
+DEFAULT_STAR_ROOT = Path(
+    os.environ.get(
+        "LOOM_STAR_ROOT",
+        os.environ.get(
+            "LOOM_SCOPE_ROOT",
+            os.environ.get("OBSIDIAN_RAG_ROOT", str(DEFAULT_VAULT / "Star")),
+        ),
+    )
+)
+DEFAULT_SCOPE = DEFAULT_STAR_ROOT
+DEFAULT_CLIPPINGS_ROOT = Path(os.environ.get("LOOM_CLIPPINGS_ROOT", str(DEFAULT_VAULT / "Clippings")))
 DEFAULT_RAW_ROOT = Path(
     os.environ.get(
         "LOOM_RAW_ROOT",
@@ -302,9 +312,17 @@ class ObsidianRAG:
         scope_root: Path = DEFAULT_SCOPE,
         db_path: Path = DEFAULT_DB,
         model_name: str | None = None,
+        clippings_root: Path | None = None,
     ):
         cfg = load_rag_config()
         self.scope_root = Path(scope_root)
+        self.star_root = self.scope_root
+        if clippings_root is not None:
+            self.clippings_root = Path(clippings_root)
+        elif self.scope_root.name == "Star" or (self.scope_root.parent / "Clippings").exists():
+            self.clippings_root = self.scope_root.parent / "Clippings"
+        else:
+            self.clippings_root = DEFAULT_CLIPPINGS_ROOT
         self.raw_root = Path(str(cfg.get("raw_root") or DEFAULT_RAW_ROOT)).expanduser()
         self.db_path = Path(db_path)
         self.gemini_api_key = str(cfg.get("gemini_api_key") or "").strip()
@@ -514,31 +532,29 @@ class ObsidianRAG:
         return arr
 
     def sync(self, force: bool = False, batch_size: int = 32) -> dict[str, Any]:
-        """Incrementally sync Loom raw_root/ and promoted Clippings/ into local SQLite index (strictly read-only on Vault)."""
+        """Incrementally sync Loom raw_root/ and Obsidian Star/ into local SQLite index (strictly read-only on Vault)."""
         t0 = time.time()
 
-        # 1. Scan current .md files across Loom raw_root/ and promoted Obsidian Clippings/
+        # 1. Scan current .md files across Obsidian Star/ (all notes admitted) and Loom raw_root/
         current_files: dict[str, tuple[Path, Path, str, int, int]] = {}
         scan_roots: list[tuple[Path, str]] = []
         if self.scope_root.exists():
-            scan_roots.append((self.scope_root, ""))
+            scan_roots.append((self.scope_root, "Star/"))
         if self.raw_root.exists():
             scan_roots.append((self.raw_root, "raw/"))
 
         if not scan_roots:
-            return {"error": f"Neither scope root ({self.scope_root}) nor raw root ({self.raw_root}) exists"}
+            return {"error": f"Neither Star root ({self.scope_root}) nor raw root ({self.raw_root}) exists"}
 
         for scan_root, prefix in scan_roots:
             for root, dirs, files in os.walk(scan_root):
                 dirs[:] = [d for d in dirs if not d.startswith(".") and d != "youtube_raw"]
                 for f in files:
-                    if not f.endswith(".md"):
+                    if f.startswith(".") or not f.endswith(".md"):
                         continue
                     if prefix == "raw/" and f == "CATALOG.md":
                         continue
                     fp = Path(root) / f
-                    if prefix == "" and not is_clipping_promoted(read_frontmatter(fp)):
-                        continue
                     st = fp.stat()
                     rel = prefix + fp.relative_to(scan_root).as_posix()
                     current_files[rel] = (fp, scan_root, prefix, st.st_mtime_ns, st.st_size)
@@ -963,31 +979,57 @@ class ObsidianRAG:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    @staticmethod
+    def _is_within(path: Path, root: Path | None) -> bool:
+        if root is None:
+            return False
+        try:
+            path.relative_to(root)
+            return True
+        except ValueError:
+            return False
+
     def read_note(self, rel_path: str) -> dict[str, Any]:
-        # Accept relative path under Clippings/ or raw/, or absolute path inside allowed roots
+        # Accept relative path under Star/, Clippings/, or raw/, or absolute path inside allowed roots
         p = Path(rel_path)
-        scope_resolved = self.scope_root.resolve()
+        star_resolved = self.scope_root.resolve()
+        clippings_resolved = self.clippings_root.resolve() if self.clippings_root is not None else None
         raw_resolved = self.raw_root.resolve() if self.raw_root.exists() else None
 
         if p.is_absolute():
             target = p.resolve()
         elif rel_path.startswith("raw/") and raw_resolved is not None:
             target = (raw_resolved / rel_path.removeprefix("raw/")).resolve()
+        elif rel_path.startswith("Star/"):
+            target = (star_resolved / rel_path.removeprefix("Star/")).resolve()
+        elif rel_path.startswith("Clippings/") and clippings_resolved is not None:
+            target = (clippings_resolved / rel_path.removeprefix("Clippings/")).resolve()
         else:
-            cleaned = rel_path.removeprefix("Clippings/").lstrip("/")
-            target = (self.scope_root / cleaned).resolve()
+            cleaned = rel_path.lstrip("/")
+            star_cand = (star_resolved / cleaned).resolve()
+            clip_cand = (clippings_resolved / cleaned).resolve() if clippings_resolved is not None else None
+            if self._is_within(star_cand, star_resolved) and star_cand.exists() and star_cand.is_file():
+                target = star_cand
+            elif clip_cand is not None and self._is_within(clip_cand, clippings_resolved) and clip_cand.exists() and clip_cand.is_file():
+                target = clip_cand
+            else:
+                target = star_cand
 
-        allowed = str(target).startswith(str(scope_resolved) + os.sep) or (
-            raw_resolved is not None and str(target).startswith(str(raw_resolved) + os.sep)
+        allowed = (
+            self._is_within(target, star_resolved)
+            or self._is_within(target, clippings_resolved)
+            or self._is_within(target, raw_resolved)
         )
         if not allowed:
-            return {"error": f"Access denied: path must be inside Clippings/ or {self.raw_root}"}
+            return {"error": f"Access denied: path must be inside Star/, Clippings/, or {self.raw_root}"}
         if not target.exists() or not target.is_file():
             return {"error": f"Note not found: {rel_path}"}
 
         content = target.read_text(encoding="utf-8", errors="ignore")
-        if str(target).startswith(str(scope_resolved) + os.sep):
-            out_rel = target.relative_to(scope_resolved).as_posix()
+        if self._is_within(target, star_resolved):
+            out_rel = "Star/" + target.relative_to(star_resolved).as_posix()
+        elif self._is_within(target, clippings_resolved):
+            out_rel = "Clippings/" + target.relative_to(clippings_resolved).as_posix()
         else:
             out_rel = "raw/" + target.relative_to(raw_resolved).as_posix()
         return {
@@ -1012,7 +1054,9 @@ class ObsidianRAG:
             last_sync_row = conn.execute("SELECT value FROM meta_info WHERE key='last_sync'").fetchone()
             db_mb = round(self.db_path.stat().st_size / (1024 * 1024), 2) if self.db_path.exists() else 0.0
             return {
+                "star_root": str(self.scope_root),
                 "scope_root": str(self.scope_root),
+                "clippings_root": str(self.clippings_root),
                 "raw_root": str(self.raw_root),
                 "db_path": str(self.db_path),
                 "db_size_mb": db_mb,
