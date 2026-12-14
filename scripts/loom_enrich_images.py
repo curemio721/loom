@@ -163,11 +163,16 @@ def resolve_image_path(ref: str, md_path: Path, vault: Path, img_idx: dict[str, 
     if not any(Path(v).suffix.lower() in IMG_EXTS for v in variants):
         return None
 
+    vault_resolved = vault.resolve()
+
     for v in variants:
         norm = v.replace("\\", "/")
+        if norm.startswith("/") or Path(norm).is_absolute():
+            continue
+
         candidates: list[Path | None] = [
             md_path.parent / norm,
-            vault / norm.lstrip("/"),
+            vault / norm,
         ]
         # Fallback for notes moved across folder depths (e.g. Clippings/X/foo.md -> Star/foo.md
         # where ../../Attachments/... no longer resolves from Star/).
@@ -179,17 +184,26 @@ def resolve_image_path(ref: str, md_path: Path, vault: Path, img_idx: dict[str, 
             candidates.append(img_idx.get(att_rel))
             candidates.append(img_idx.get(att_rel.lower()))
 
-        candidates.extend(
-            [
-                img_idx.get(norm),
-                img_idx.get(norm.lower()),
-                img_idx.get(Path(norm).name),
-                img_idx.get(Path(norm).name.lower()),
-            ]
-        )
+        if ".." not in Path(norm).parts:
+            candidates.extend(
+                [
+                    img_idx.get(norm),
+                    img_idx.get(norm.lower()),
+                    img_idx.get(Path(norm).name),
+                    img_idx.get(Path(norm).name.lower()),
+                ]
+            )
+
         for cand in candidates:
-            if cand is not None and cand.exists() and cand.is_file():
-                return cand.resolve()
+            if cand is None:
+                continue
+            try:
+                resolved = cand.resolve()
+                resolved.relative_to(vault_resolved)
+            except (OSError, ValueError):
+                continue
+            if resolved.exists() and resolved.is_file():
+                return resolved
     return None
 
 

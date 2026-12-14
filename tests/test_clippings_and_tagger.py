@@ -736,6 +736,56 @@ class TestLoomEnrichImagesStarOnly(unittest.TestCase):
             self.assertEqual(after["pending_count"], 0)
             self.assertEqual(after["skipped_already"], 2)
 
+    def test_resolve_image_path_blocks_vault_traversal_and_absolute_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            vault = root / "vault"
+            star = vault / "Star"
+            attach = vault / "Attachments" / "x" / "101"
+            star.mkdir(parents=True)
+            attach.mkdir(parents=True)
+
+            pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 128, 128), False)
+            inside_img = attach / "01.png"
+            inside_img.write_bytes(pix.tobytes("png"))
+
+            # Files outside vault that must NEVER be resolved
+            outside_img = root / "outside.png"
+            outside_img.write_bytes(pix.tobytes("png"))
+            outside_att = root / "Attachments" / "x" / "101"
+            outside_att.mkdir(parents=True)
+            outside_same_rel = outside_att / "outside_only.png"
+            outside_same_rel.write_bytes(pix.tobytes("png"))
+
+            # Symlink inside vault pointing outside vault must also be rejected
+            evil_symlink = attach / "escape.png"
+            evil_symlink.symlink_to(outside_img)
+
+            md_path = star / "moved.md"
+            md_path.write_text("# test\n", encoding="utf-8")
+            img_idx = enrich_mod.build_image_index(vault)
+
+            # Valid moved-note fallback resolves to inside vault
+            self.assertEqual(
+                enrich_mod.resolve_image_path("../../Attachments/x/101/01.png", md_path, vault, img_idx),
+                inside_img.resolve(),
+            )
+            # Moved-note relative path pointing to file ONLY outside vault is rejected
+            self.assertIsNone(
+                enrich_mod.resolve_image_path("../../Attachments/x/101/outside_only.png", md_path, vault, img_idx)
+            )
+            # Arbitrary ../ traversal outside vault is rejected
+            self.assertIsNone(enrich_mod.resolve_image_path("../../outside.png", md_path, vault, img_idx))
+            self.assertIsNone(
+                enrich_mod.resolve_image_path("../../Attachments/../../outside.png", md_path, vault, img_idx)
+            )
+            # URL-encoded ../ traversal is rejected
+            self.assertIsNone(enrich_mod.resolve_image_path("%2e%2e/%2e%2e/outside.png", md_path, vault, img_idx))
+            # Absolute path outside (or even matching basename) is rejected
+            self.assertIsNone(enrich_mod.resolve_image_path(str(outside_img), md_path, vault, img_idx))
+            # Symlink escaping vault is rejected
+            self.assertIsNone(enrich_mod.resolve_image_path("Attachments/x/101/escape.png", md_path, vault, img_idx))
+
 
 class TestStarredVideoTranscription(unittest.TestCase):
     def test_only_star_folder_video_notes_trigger_transcribe(self) -> None:
