@@ -73,6 +73,15 @@ def fetch_fxtwitter_videos(page_url: str) -> list[dict]:
         vids = tweet.get("media", {}).get("videos", []) or []
         if not vids and tweet.get("quote"):
             vids = tweet["quote"].get("media", {}).get("videos", []) or []
+        if not vids and isinstance(tweet.get("article"), dict):
+            import x_markdown as xm  # local sibling module
+
+            m_idx = xm.index_media_entities(tweet["article"].get("media_entities") or [])
+            seen_urls: set[str] = set()
+            for minfo in m_idx.values():
+                if minfo.get("kind") == "video" and minfo.get("url") not in seen_urls:
+                    seen_urls.add(minfo["url"])
+                    vids.append({"url": minfo["url"], "thumbnail_url": minfo.get("thumbnail_url", "")})
         return vids
     except Exception as e:
         print(f"  [warn] fxtwitter fetch failed for {tweet_id}: {e}")

@@ -15,6 +15,11 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+import x_markdown as xm  # noqa: E402
+
 CFG_DIR = Path.home() / ".config" / "x-to-obsidian"
 PENDING_PATH = CFG_DIR / "pending_tweets.json"
 DEFAULT_AI_META_PATH = CFG_DIR / "pending_ai_meta.json"
@@ -40,14 +45,41 @@ def yaml_quote(s: str) -> str:
     return f'"{s}"'
 
 
-def render_video_tag(v: dict) -> str:
-    v_url = v.get("url", "")
-    poster = v.get("thumbnail_url", "")
-    poster_attr = f' poster="{poster}"' if poster else ""
-    return (
-        f'<video src="{v_url}"{poster_attr} controls playsinline '
-        f'style="max-width: 100%; max-height: 480px; border-radius: 8px;"></video>'
-    )
+render_video_tag = xm.render_video_tag
+_FX_TWEET_CACHE: dict[str, dict | None] = {}
+_LOCAL_ARTICLE_CACHE: dict[Path, dict[str, dict]] = {}
+
+
+def _callout_lines(text: str) -> list[str]:
+    return [f"> {ln}" if ln.strip() else ">" for ln in text.splitlines()]
+
+
+def get_local_article_index(notes_dir: Path) -> dict[str, dict]:
+    """Scan `notes_dir` for existing `source: x-article` notes keyed by `tweet_id`."""
+    resolved = notes_dir.resolve()
+    if resolved in _LOCAL_ARTICLE_CACHE:
+        return _LOCAL_ARTICLE_CACHE[resolved]
+    idx: dict[str, dict] = {}
+    if notes_dir.exists():
+        for p in notes_dir.glob("*.md"):
+            try:
+                head = p.read_text(encoding="utf-8", errors="ignore")[:1000]
+            except Exception:
+                continue
+            if "source: x-article" not in head:
+                continue
+            tm = re.search(r'^tweet_id:\s*"?([^"\n]+)"?$', head, re.M)
+            if not tm:
+                continue
+            title_m = re.search(r'^title:\s*"(.+?)"\s*$', head, re.M)
+            cover_m = re.search(r'^cover:\s*"?\[\[([^\]]+)\]\]"?\s*$', head, re.M)
+            idx[tm.group(1).strip()] = {
+                "rel_path": f"Clippings/X/{p.stem}",
+                "title": title_m.group(1) if title_m else p.stem,
+                "cover": cover_m.group(1) if cover_m else None,
+            }
+    _LOCAL_ARTICLE_CACHE[resolved] = idx
+    return idx
 
 
 def download_image(url: str, dst: Path) -> bool:
@@ -69,13 +101,13 @@ def download_image(url: str, dst: Path) -> bool:
         return False
 
 
-def download_all_images(tid: str, urls: list[str], prefix: str = "") -> list[str]:
+def download_all_images(tid: str, urls: list[str], prefix: str = "", start_idx: int = 1) -> list[str]:
     if not urls:
         return []
     dst_dir = OUT_ATTACH_DIR / tid
     results: list[tuple[int, str]] = []
     tasks = []
-    for idx, u in enumerate(urls, 1):
+    for idx, u in enumerate(urls, start_idx):
         ext = ".jpg"
         m = re.search(r"\.(png|jpg|jpeg|webp|gif)(?:\?|$)", u, flags=re.I)
         if m:
@@ -105,64 +137,197 @@ def unique_out_path(out_dir: Path, base_stem: str, tid: str) -> Path:
     return out_path
 
 
-def fetch_fxtwitter_article(page_url: str) -> dict | None:
-    """当 Likes 列表未返回 X-Article 正文时，通过公开 api.fxtwitter.com 补拉完整长文与封面图。"""
-    m = re.search(r"(?:x\.com|twitter\.com)/([^/]+)/status/(\d+)", page_url or "")
-    if not m:
+def fetch_fxtwitter_tweet(tweet_id_or_url: str) -> dict | None:
+    """通过公开 api.fxtwitter.com 拉取推文（含 X-Article content_state 与 media_entities），带内存缓存。"""
+    m = re.search(r"(?:x\.com|twitter\.com)/([^/]+)/status/(\d+)", tweet_id_or_url or "")
+    if m:
+        user, tid = m.group(1), m.group(2)
+    elif re.fullmatch(r"\d+", (tweet_id_or_url or "").strip()):
+        user, tid = "i", tweet_id_or_url.strip()
+    else:
         return None
-    user, tid = m.group(1), m.group(2)
+    if tid in _FX_TWEET_CACHE:
+        return _FX_TWEET_CACHE[tid]
     api_url = f"https://api.fxtwitter.com/{user}/status/{tid}"
     try:
         req = urllib.request.Request(api_url, headers={"User-Agent": UA})
         with urllib.request.urlopen(req, timeout=12) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        art = data.get("tweet", {}).get("article")
-        if not isinstance(art, dict):
+        tw = data.get("tweet")
+        if not isinstance(tw, dict):
+            _FX_TWEET_CACHE[tid] = None
             return None
-        blocks = (art.get("content") or {}).get("blocks") or []
-        full_lines = []
-        for b in blocks:
-            btype = b.get("type", "unstyled")
-            btxt = (b.get("text") or "").strip()
-            if not btxt:
-                continue
-            if btype == "header-one":
-                full_lines.append(f"## {btxt}")
-            elif btype == "header-two":
-                full_lines.append(f"### {btxt}")
-            elif btype == "blockquote":
-                full_lines.append(f"> {btxt}")
-            elif btype in ("unordered-list-item", "ordered-list-item"):
-                full_lines.append(f"- {btxt}")
-            else:
-                full_lines.append(btxt)
-        cover = (art.get("cover_media") or {}).get("media_info", {}).get("original_img_url", "")
-        return {
-            "title": art.get("title", ""),
-            "cover_url": cover,
-            "full_text": "\n\n".join(full_lines),
-        }
+        _FX_TWEET_CACHE[tid] = tw
+        return tw
     except Exception:
+        _FX_TWEET_CACHE[tid] = None
         return None
+
+
+def fetch_fxtwitter_article(page_url: str) -> dict | None:
+    """当 Likes 列表未返回完整 X-Article 时，通过公开 api.fxtwitter.com 补拉 content_state 与 media_entities。"""
+    tw = fetch_fxtwitter_tweet(page_url)
+    if not tw:
+        return None
+    art = tw.get("article")
+    if not isinstance(art, dict):
+        return None
+    content = art.get("content") or {}
+    media_entities = art.get("media_entities") or []
+    rendered = xm.render_article_content(content, media_entities)
+    cover = (art.get("cover_media") or {}).get("media_info", {}).get("original_img_url", "")
+    return {
+        "article_id": f"article_{art['id']}" if art.get("id") else "",
+        "title": html_lib.unescape(art.get("title", "") or ""),
+        "preview": html_lib.unescape(art.get("preview_text", "") or ""),
+        "cover_url": cover,
+        "content_state": content,
+        "media_entities": media_entities,
+        "has_video": rendered["has_video"],
+        "full_text": rendered["markdown"],
+    }
+
+
+def render_embedded_tweet_callout(tweet_id: str, parent_attach_id: str, notes_dir: Path) -> str:
+    """将 X-Article 中嵌入的 TWEET 实体渲染为 Obsidian Callout（支持内嵌推文与关联长文）。"""
+    tw = fetch_fxtwitter_tweet(tweet_id)
+    fallback_url = f"https://x.com/i/status/{tweet_id}"
+    if not tw:
+        return f"> [!quote] 嵌入推文\n> [查看原推]({fallback_url})"
+
+    author_obj = tw.get("author") or {}
+    name = author_obj.get("name") or ""
+    sname = author_obj.get("screen_name") or ""
+    author = f"{name} (@{sname})" if sname else (name or "嵌入推文")
+    tw_url = tw.get("url") or fallback_url
+
+    art = tw.get("article")
+    if isinstance(art, dict) and art.get("title"):
+        art_id = f"article_{art['id']}" if art.get("id") else ""
+        art_title = html_lib.unescape(art.get("title") or "X 长文")
+        preview = html_lib.unescape((art.get("preview_text") or "").strip())
+        local = get_local_article_index(notes_dir).get(art_id) if art_id else None
+        if local:
+            lines = [f"> [!abstract] X 长文 · [[{local['rel_path']}|{art_title}]]"]
+            if local.get("cover"):
+                lines.append(f"> ![[{local['cover']}]]")
+            if preview:
+                lines.extend(_callout_lines(preview))
+            lines.append(f"> 👉 [[{local['rel_path']}|📖 打开本地完整长文]] · [X 原文]({tw_url})")
+        else:
+            lines = [f"> [!abstract] X 长文 · {art_title}（{author}）"]
+            if preview:
+                lines.extend(_callout_lines(preview))
+            lines.append(f"> [阅读原文]({tw_url})")
+        return "\n".join(lines)
+
+    raw_text = html_lib.unescape((tw.get("text") or "").strip())
+    lines = [f"> [!quote] 引用推文 · {author}"]
+    if raw_text:
+        lines.extend(_callout_lines(raw_text))
+    media = tw.get("media") or {}
+    photos = [p.get("url") for p in (media.get("photos") or []) if p.get("url")]
+    if photos:
+        rel_imgs = download_all_images(parent_attach_id, photos, prefix=f"tw_{tweet_id}_")
+        if rel_imgs:
+            lines.append(">")
+            lines.append("> " + " ".join(f"![[{p}]]" for p in rel_imgs))
+    videos = media.get("videos") or []
+    if videos:
+        lines.append(">")
+        for v in videos:
+            lines.append(f"> {render_video_tag(v)}")
+    lines.append(f"> [查看原推]({tw_url})")
+    return "\n".join(lines)
+
+
+def _download_article_inline_images(
+    art_id: str,
+    media_entities: list[dict],
+    start_idx: int,
+) -> dict[str, str]:
+    """Download all ApiImage entries in `media_entities` and return {original_url: local_wikilink_path}."""
+    idx_map = xm.index_media_entities(media_entities)
+    unique_urls: list[str] = []
+    seen_urls: set[str] = set()
+    for info in idx_map.values():
+        if info.get("kind") == "image":
+            u = info.get("url", "")
+            if u and u not in seen_urls:
+                seen_urls.add(u)
+                unique_urls.append(u)
+    if not unique_urls:
+        return {}
+    dst_dir = OUT_ATTACH_DIR / art_id
+    url_to_rel: dict[str, str] = {}
+    tasks: list[tuple[str, Path, str]] = []
+    for i, u in enumerate(unique_urls, start_idx):
+        ext = ".jpg"
+        m = re.search(r"\.(png|jpg|jpeg|webp|gif)(?:\?|$)", u, flags=re.I)
+        if m:
+            ext = "." + m.group(1).lower()
+        fname = f"{i:02d}{ext}"
+        tasks.append((u, dst_dir / fname, f"Attachments/x/{art_id}/{fname}"))
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        futs = [(u, rel, ex.submit(download_image, u, dst)) for u, dst, rel in tasks]
+        for u, rel, fut in futs:
+            if fut.result():
+                url_to_rel[u] = rel
+    return url_to_rel
+
+
+def _render_article_body(art: dict, art_id: str, notes_dir: Path) -> tuple[str, bool]:
+    """Render full X-Article body (downloading inline images and resolving embedded tweets)."""
+    cs = art.get("content_state") or {}
+    me = art.get("media_entities") or []
+    if cs.get("blocks"):
+        start_idx = 2 if art.get("cover_url") else 1
+        img_map = _download_article_inline_images(art_id, me, start_idx=start_idx)
+
+        def media_resolver(minfo: dict) -> str | None:
+            if minfo.get("kind") == "image":
+                rel = img_map.get(minfo.get("url", ""))
+                if rel:
+                    return f"![[{rel}]]"
+                return f"![image]({minfo['url']})"
+            return render_video_tag(minfo)
+
+        def tweet_resolver(tid: str) -> str | None:
+            return render_embedded_tweet_callout(tid, art_id, notes_dir)
+
+        rendered = xm.render_article_content(
+            cs,
+            me,
+            media_resolver=media_resolver,
+            tweet_resolver=tweet_resolver,
+        )
+        return rendered["markdown"], bool(rendered["has_video"])
+    return (art.get("full_text") or "").strip(), bool(art.get("has_video"))
 
 
 def write_article(tweet: dict, ai: dict) -> dict | None:
     art = tweet.get("article")
     if not art:
         return None
-    if not art.get("full_text"):
+    has_cs = bool((art.get("content_state") or {}).get("blocks"))
+    needs_fx = (not art.get("full_text")) or ("content_state" in art and not has_cs)
+    if needs_fx:
         fx = fetch_fxtwitter_article(tweet.get("url", ""))
-        if fx and fx.get("full_text"):
+        if fx and (fx.get("full_text") or (fx.get("content_state") or {}).get("blocks")):
             art = dict(art)
-            art["full_text"] = fx["full_text"]
+            for k in ("full_text", "content_state", "media_entities", "has_video", "preview"):
+                if fx.get(k) is not None and (not art.get(k) or k in ("content_state", "media_entities", "has_video")):
+                    art[k] = fx[k]
             if not art.get("cover_url") and fx.get("cover_url"):
                 art["cover_url"] = fx["cover_url"]
             if not art.get("title") and fx.get("title"):
                 art["title"] = fx["title"]
-    if not art.get("full_text"):
+    if not art.get("full_text") and not (art.get("content_state") or {}).get("blocks"):
         return None
+
     art_id = art["article_id"]
-    title = art.get("title") or ai.get("title") or "X Article"
+    title = html_lib.unescape(art.get("title") or ai.get("title") or "X Article")
     published = tweet["published"]
     saved = tweet["saved"]
     author = tweet["author"]
@@ -172,9 +337,13 @@ def write_article(tweet: dict, ai: dict) -> dict | None:
 
     cover_rel = None
     if art.get("cover_url"):
-        imgs = download_all_images(art_id, [art["cover_url"]])
+        imgs = download_all_images(art_id, [art["cover_url"]], start_idx=1)
         if imgs:
             cover_rel = imgs[0]
+
+    body_md, has_video = _render_article_body(art, art_id, OUT_NOTES_DIR)
+    if not body_md:
+        return None
 
     cover_line = f'cover: "[[{cover_rel}]]"' if cover_rel else ""
     fm_lines = [
@@ -190,7 +359,7 @@ def write_article(tweet: dict, ai: dict) -> dict | None:
         f"priority: {priority}",
         "read: false",
         "star: false",
-        "has_video: false",
+        f"has_video: {'true' if has_video else 'false'}",
     ]
     if cover_line:
         fm_lines.append(cover_line)
@@ -201,22 +370,29 @@ def write_article(tweet: dict, ai: dict) -> dict | None:
 
     parts = []
     if tweet.get("text"):
-        lead = "\n".join(f"> {ln}" if ln.strip() else ">" for ln in tweet["text"].splitlines())
+        lead = "\n".join(_callout_lines(tweet["text"]))
         parts.append(f"> [!quote]- 原推导语（点击展开）\n{lead}")
     if cover_rel:
         parts.append(f"![[{cover_rel}]]")
-    parts.append(art["full_text"])
+    parts.append(body_md)
 
     OUT_ARTICLES_DIR.mkdir(parents=True, exist_ok=True)
     base_stem = f"{published or saved} - {sanitize_filename(title, 48)}"
     out_path = unique_out_path(OUT_ARTICLES_DIR, base_stem, art_id)
     out_path.write_text(f"{frontmatter}\n\n{header}\n" + "\n\n".join(parts) + "\n", encoding="utf-8")
-    return {
+
+    info = {
         "article_id": art_id,
         "rel_path": f"Clippings/X/{out_path.stem}",
         "cover": cover_rel,
         "title": title,
     }
+    get_local_article_index(OUT_NOTES_DIR)[art_id] = {
+        "rel_path": info["rel_path"],
+        "title": title,
+        "cover": cover_rel,
+    }
+    return info
 
 
 def write_tweet(tweet: dict, ai: dict) -> tuple[Path, list[str]]:
@@ -259,25 +435,37 @@ def write_tweet(tweet: dict, ai: dict) -> tuple[Path, list[str]]:
         if linked_art.get("cover"):
             card.append(f"> ![[{linked_art['cover']}]]")
         if tweet["article"].get("preview"):
-            card.append(f"> {tweet['article']['preview']}")
+            card.extend(_callout_lines(tweet["article"]["preview"].strip()))
         card.append(f"> 👉 [[{linked_art['rel_path']}|📖 打开本地完整长文]] · [X 原文]({page_url})")
         body_parts.append("\n".join(card))
     elif tweet.get("article"):
         art = tweet["article"]
         card = [f"> [!abstract] X 长文 · {art.get('title', 'X Article')}"]
         if art.get("preview"):
-            card.append(f"> {art['preview']}")
+            card.extend(_callout_lines(art["preview"].strip()))
         card.append(f"> [阅读原文]({page_url})")
         body_parts.append("\n".join(card))
 
-    # 如果有引用推文，把引用推文及其图片/视频完整放进 Callout 内部
+    # 如果有引用推文，把引用推文及其图片/视频/关联 X-Article 完整放进 Callout 内部
     q = tweet.get("quote")
     if q:
         q_imgs = download_all_images(tid, q.get("images") or [], prefix="q_")
         qlines = [f"> [!quote] 引用推文 · {q.get('author', '引用推文')}"]
-        if q.get("text"):
-            for ln in q["text"].splitlines():
-                qlines.append(f"> {ln}" if ln.strip() else ">")
+        q_art = q.get("article")
+        q_text = (q.get("text") or "").strip()
+        if q_text and not (q_art and re.fullmatch(r"https?://(?:x|twitter)\.com/i/article/\d+", q_text)):
+            qlines.extend(_callout_lines(q_text))
+        if q_art:
+            q_art_id = q_art.get("article_id", "")
+            q_art_title = html_lib.unescape(q_art.get("title") or "X 长文")
+            local_q_art = get_local_article_index(OUT_NOTES_DIR).get(q_art_id) if q_art_id else None
+            if local_q_art:
+                qlines.append(f"> **长文**：[[{local_q_art['rel_path']}|{q_art_title}]]")
+            else:
+                qlines.append(f"> **长文**：{q_art_title}")
+            q_preview = html_lib.unescape((q_art.get("preview") or "").strip())
+            if q_preview:
+                qlines.extend(_callout_lines(q_preview))
         if q_imgs:
             qlines.append(">")
             qlines.append("> " + " ".join(f"![[{p}]]" for p in q_imgs))
@@ -295,9 +483,14 @@ def write_tweet(tweet: dict, ai: dict) -> tuple[Path, list[str]]:
         lang_names = {"en": "英文", "ja": "日语", "es": "西班牙语", "fr": "法语", "de": "德语", "pt": "葡萄牙语", "ko": "韩语"}
         lang_label = lang_names.get(lang_code, lang_code)
         orig_lines = []
+        in_fence = False
         for ln in orig_text.splitlines():
+            stripped = ln.strip()
+            if stripped.startswith("```"):
+                in_fence = not in_fence
             s = re.sub(r"^>\s*\[![^\]]+\]-?\s*", "【引用】", ln.rstrip())
-            s = re.sub(r"^(#{1,6})\s+", r"\\\1 ", s)
+            if not in_fence:
+                s = re.sub(r"^(#{1,6})\s+", r"\\\1 ", s)
             orig_lines.append(f"> {s}" if s.strip() else ">")
         body_parts.append(f"> [!note]- 查看原文（{lang_label}）\n" + "\n".join(orig_lines))
 

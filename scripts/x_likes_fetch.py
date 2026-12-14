@@ -6,6 +6,7 @@ X (Twitter) Likes 后台增量拉取脚本（无需打开 Chrome，支持永久�
 """
 
 import argparse
+import html as html_lib
 import json
 import os
 import random
@@ -18,6 +19,18 @@ import urllib.request
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+if str(_SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(_SCRIPT_DIR))
+import x_markdown as xm  # noqa: E402
+
+ARTICLE_FIELD_TOGGLES = {
+    "withArticleRichContentState": True,
+    "withArticlePlainText": False,
+    "withGrokAnalyze": False,
+    "withDisallowedReplyControls": False,
+}
 
 CFG_DIR = Path.home() / ".config" / "x-to-obsidian"
 COOKIES_PATH = CFG_DIR / "cookies.json"
@@ -67,7 +80,7 @@ def load_graphql_registry(force_refresh: bool = False) -> dict:
         data = json.loads(resp.read().decode("utf-8"))
     slim = {
         k: data["graphql"][k]
-        for k in ("Likes", "UserByScreenName", "Viewer")
+        for k in ("Likes", "UserByScreenName", "Viewer", "TweetResultByRestId")
         if k in data.get("graphql", {})
     }
     API_CACHE_PATH.write_text(json.dumps(slim, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -141,20 +154,8 @@ def parse_created_at(s: str) -> str:
         return s[:10]
 
 
-def expand_tco_urls(text: str, entities: dict) -> str:
-    if not text or not isinstance(entities, dict):
-        return text
-    for u in entities.get("urls", []) or []:
-        short = u.get("url")
-        expanded = u.get("expanded_url")
-        if short and expanded:
-            text = text.replace(short, expanded)
-    # 去掉末尾纯媒体 t.co 链接
-    for m in entities.get("media", []) or []:
-        short = m.get("url")
-        if short:
-            text = text.replace(short, "")
-    return re.sub(r"\n{3,}", "\n\n", text).strip()
+def expand_tco_urls(text: str, entities: dict, richtext: dict | None = None) -> str:
+    return xm.expand_and_unescape_tweet_text(text, entities, richtext)
 
 
 def extract_media(legacy: dict) -> tuple[list[str], list[dict]]:
@@ -181,46 +182,117 @@ def extract_media(legacy: dict) -> tuple[list[str], list[dict]]:
     return images, videos
 
 
-def extract_article(tweet: dict) -> dict | None:
+def fetch_full_tweet_for_article(
+    tid: str,
+    page_url: str,
+    cookies: dict | None = None,
+    registry: dict | None = None,
+) -> dict | None:
+    """补拉包含完整 content_state 与 media_entities 的推文节点（优先 GraphQL TweetResultByRestId，回退 fxtwitter）。"""
+    if cookies and registry and "TweetResultByRestId" in registry and tid:
+        op = registry["TweetResultByRestId"]
+        params = urllib.parse.urlencode(
+            {
+                "variables": json.dumps(
+                    {"tweetId": str(tid), "withCommunity": False, "includePromotedContent": False, "withVoice": False},
+                    separators=(",", ":"),
+                ),
+                "features": json.dumps(op.get("features", {}), separators=(",", ":")),
+                "fieldToggles": json.dumps(ARTICLE_FIELD_TOGGLES, separators=(",", ":")),
+            }
+        )
+        try:
+            data = x_get(f"{op['url']}?{params}", cookies)
+            tw = unwrap_tweet(data.get("data", {}).get("tweetResult"))
+            art_res = (tw.get("article") or {}).get("article_results", {}).get("result") if tw else None
+            gql_has_blocks = isinstance(art_res, dict) and bool((art_res.get("content_state") or {}).get("blocks"))
+            if gql_has_blocks and art_res.get("media_entities") is not None:
+                return tw
+        except Exception:
+            tw = None
+            gql_has_blocks = False
+    else:
+        tw = None
+        gql_has_blocks = False
+
+    m = re.search(r"(?:x\.com|twitter\.com)/([^/]+)/status/(\d+)", page_url or "")
+    if m:
+        api_url = f"https://api.fxtwitter.com/{m.group(1)}/status/{m.group(2)}"
+        try:
+            req = urllib.request.Request(api_url, headers={"User-Agent": UA})
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                fx = json.loads(resp.read().decode("utf-8"))
+            art = fx.get("tweet", {}).get("article")
+            if isinstance(art, dict) and (art.get("content") or {}).get("blocks"):
+                return {
+                    "article": {
+                        "article_results": {
+                            "result": {
+                                "rest_id": str(art.get("id") or tid),
+                                "title": art.get("title", ""),
+                                "preview_text": art.get("preview_text", ""),
+                                "cover_media": art.get("cover_media") or {},
+                                "content_state": art.get("content") or {},
+                                "media_entities": art.get("media_entities") or [],
+                            }
+                        }
+                    }
+                }
+        except Exception:
+            pass
+    return tw if gql_has_blocks else None
+
+
+def extract_article(
+    tweet: dict,
+    page_url: str = "",
+    cookies: dict | None = None,
+    registry: dict | None = None,
+) -> dict | None:
     art_res = (tweet.get("article") or {}).get("article_results", {}).get("result")
     if not isinstance(art_res, dict) or not art_res.get("rest_id"):
         return None
     art_id = f"article_{art_res['rest_id']}"
-    title = art_res.get("title", "")
-    preview = art_res.get("preview_text", "")
+
+    cs = art_res.get("content_state")
+    me = art_res.get("media_entities")
+    # Likes GraphQL 常省略 content_state 或 media_entities，按需用 TweetResultByRestId / fxtwitter 补齐
+    if (not cs or not cs.get("blocks") or me is None) and (cookies or page_url):
+        tid = str(tweet.get("rest_id") or (tweet.get("legacy") or {}).get("id_str") or "")
+        full_tw = fetch_full_tweet_for_article(tid, page_url, cookies, registry)
+        if full_tw:
+            full_art = (full_tw.get("article") or {}).get("article_results", {}).get("result")
+            if isinstance(full_art, dict):
+                art_res = full_art
+                cs = art_res.get("content_state")
+                me = art_res.get("media_entities")
+
+    title = html_lib.unescape(art_res.get("title", "") or "")
+    preview = html_lib.unescape(art_res.get("preview_text", "") or "")
     cover = (
         (art_res.get("cover_media") or {})
         .get("media_info", {})
         .get("original_img_url", "")
     )
-    # 尝试从 content_state 提取完整段落
-    blocks = (art_res.get("content_state") or {}).get("blocks") or []
-    full_lines = []
-    for b in blocks:
-        btype = b.get("type", "unstyled")
-        btxt = (b.get("text") or "").strip()
-        if not btxt:
-            continue
-        if btype == "header-one":
-            full_lines.append(f"## {btxt}")
-        elif btype == "header-two":
-            full_lines.append(f"### {btxt}")
-        elif btype == "blockquote":
-            full_lines.append(f"> {btxt}")
-        elif btype in ("unordered-list-item", "ordered-list-item"):
-            full_lines.append(f"- {btxt}")
-        else:
-            full_lines.append(btxt)
+    rendered = xm.render_article_content(cs, me)
     return {
         "article_id": art_id,
         "title": title,
         "preview": preview,
         "cover_url": cover,
-        "full_text": "\n\n".join(full_lines),
+        "content_state": cs or {},
+        "media_entities": me or [],
+        "has_video": rendered["has_video"],
+        "full_text": rendered["markdown"],
     }
 
 
-def parse_tweet_node(tweet: dict, include_quote: bool = True) -> dict:
+def parse_tweet_node(
+    tweet: dict,
+    include_quote: bool = True,
+    cookies: dict | None = None,
+    registry: dict | None = None,
+) -> dict:
     legacy = tweet.get("legacy") or {}
     tid = str(tweet.get("rest_id") or legacy.get("id_str") or "")
     user_res = (tweet.get("core") or {}).get("user_results", {}).get("result", {})
@@ -232,24 +304,26 @@ def parse_tweet_node(tweet: dict, include_quote: bool = True) -> dict:
     page_url = f"https://x.com/{screen_name}/status/{tid}" if screen_name and tid else ""
     published = parse_created_at(legacy.get("created_at", ""))
 
-    # 优先读取 Note Tweet（长推文完整正文）
+    # 优先读取 Note Tweet（长推文完整正文 + richtext 加粗/斜体）
     note_res = (tweet.get("note_tweet") or {}).get("note_tweet_results", {}).get("result")
     if isinstance(note_res, dict) and note_res.get("text"):
         raw_text = note_res["text"]
         entities = note_res.get("entity_set") or legacy.get("entities") or {}
+        richtext = note_res.get("richtext")
     else:
         raw_text = legacy.get("full_text") or ""
         entities = legacy.get("entities") or {}
-    text = expand_tco_urls(raw_text, entities)
+        richtext = None
+    text = expand_tco_urls(raw_text, entities, richtext)
 
     images, videos = extract_media(legacy)
-    article = extract_article(tweet)
+    article = extract_article(tweet, page_url=page_url, cookies=cookies, registry=registry)
 
     quote = None
     if include_quote:
         q_node = unwrap_tweet(tweet.get("quoted_status_result"))
         if q_node:
-            quote = parse_tweet_node(q_node, include_quote=False)
+            quote = parse_tweet_node(q_node, include_quote=False, cookies=cookies, registry=registry)
 
     return {
         "tweet_id": tid,
@@ -299,6 +373,7 @@ def fetch_likes(max_items: int, full_scan: bool, stop_after_seen: int, stop_on_s
             {
                 "variables": json.dumps(variables, separators=(",", ":")),
                 "features": json.dumps(op.get("features", {}), separators=(",", ":")),
+                "fieldToggles": json.dumps(ARTICLE_FIELD_TOGGLES, separators=(",", ":")),
             }
         )
         url = f"{op['url']}?{params}"
@@ -360,8 +435,7 @@ def fetch_likes(max_items: int, full_scan: bool, stop_after_seen: int, stop_on_s
             tw = unwrap_tweet(item_content.get("tweet_results"))
             if not tw:
                 continue
-            parsed = parse_tweet_node(tw)
-            tid = parsed["tweet_id"]
+            tid = str(tw.get("rest_id") or (tw.get("legacy") or {}).get("id_str") or "")
             if not tid or tid in seen_in_run:
                 continue
             seen_in_run.add(tid)
@@ -379,6 +453,7 @@ def fetch_likes(max_items: int, full_scan: bool, stop_after_seen: int, stop_on_s
                         break
             else:
                 consecutive_seen = 0
+                parsed = parse_tweet_node(tw, cookies=cookies, registry=registry)
                 fetched_new.append(parsed)
 
             if total_scanned >= max_items:
