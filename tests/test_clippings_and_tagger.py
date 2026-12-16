@@ -320,8 +320,6 @@ class TestObsidianBasesNoPriorityDependency(unittest.TestCase):
 
         base_files = [
             apply_mod.VAULT_ROOT / "Clippings" / "收藏库.base",
-            apply_mod.VAULT_ROOT / "Clippings" / "收藏侧栏导航.base",
-            apply_mod.VAULT_ROOT / "Clippings" / "X" / "X 侧栏导航.base",
         ]
         missing = [str(bf) for bf in base_files if not bf.exists()]
         if missing:

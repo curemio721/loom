@@ -11,7 +11,7 @@ Pipeline order (zero wasted re-embedding):
   4. Run incremental Loom RAG indexing (`~/.cache/loom/index.db`).
   5. Auto-refresh dual catalog:
        - `iCloud Drive/Loom/raw/CATALOG.md`
-       - Obsidian `ai科研/Wiki/Loom-Raw-Catalog.md`
+       - Obsidian `Clippings/Loom-Raw-Catalog.md`
 
 Usage:
   python3 loom_ingest.py [--topic <slug>] [--url <u1> <u2> ...] [--yt <u1> ...] [--force-pdf] [--no-index] [--catalog-only]
@@ -43,7 +43,7 @@ CONFIG_PATH = Path.home() / ".config/loom/config.json"
 LEGACY_CONFIG_PATH = Path.home() / ".config/obsidian-rag/config.json"
 DEFAULT_RAW_ROOT = Path.home() / "Library/Mobile Documents/com~apple~CloudDocs/Loom/raw"
 OBSIDIAN_CATALOG_PATH = Path(
-    "/Users/shen/Library/Mobile Documents/iCloud~md~obsidian/Documents/markdown/ai科研/Wiki/Loom-Raw-Catalog.md"
+    "/Users/shen/Library/Mobile Documents/iCloud~md~obsidian/Documents/markdown/Clippings/Loom-Raw-Catalog.md"
 )
 DEFAULT_CLASSIFIER_MODEL = "gemini-flash-lite-latest"
 
