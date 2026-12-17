@@ -26,12 +26,35 @@ os.environ.pop("HF_TOKEN", None)
 os.environ.pop("HUGGING_FACE_HUB_TOKEN", None)
 warnings.filterwarnings("ignore", category=SyntaxWarning)
 
-import yaml
-import jieba
-import numpy as np
+_yaml_mod: Any = None
+_jieba_mod: Any = None
+_np_mod: Any = None
 
-# Silence jieba startup stdout logs so MCP stdio is never polluted
-jieba.setLogLevel(logging.WARNING)
+
+def _get_yaml() -> Any:
+    global _yaml_mod
+    if _yaml_mod is None:
+        import yaml as _yaml
+        _yaml_mod = _yaml
+    return _yaml_mod
+
+
+def _get_jieba() -> Any:
+    global _jieba_mod
+    if _jieba_mod is None:
+        import jieba as _jieba
+        # Silence jieba startup stdout logs so MCP stdio / CLI JSON is never polluted
+        _jieba.setLogLevel(logging.WARNING)
+        _jieba_mod = _jieba
+    return _jieba_mod
+
+
+def _get_numpy() -> Any:
+    global _np_mod
+    if _np_mod is None:
+        import numpy as _np
+        _np_mod = _np
+    return _np_mod
 
 DEFAULT_VAULT = Path("/Users/shen/Library/Mobile Documents/iCloud~md~obsidian/Documents/markdown")
 DEFAULT_STAR_ROOT = Path(
@@ -93,6 +116,7 @@ def tokenize_for_fts(text: str) -> str:
     """Segment Chinese with jieba search mode while preserving English/numeric tokens."""
     if not text:
         return ""
+    jieba = _get_jieba()
     tokens = []
     for tok in jieba.cut_for_search(text):
         t = tok.strip().lower()
@@ -112,7 +136,7 @@ def read_frontmatter(fp: Path) -> dict[str, Any]:
             for line in f:
                 if line in ("---\n", "---\r\n", "---"):
                     try:
-                        loaded = yaml.safe_load("".join(fm_lines))
+                        loaded = _get_yaml().safe_load("".join(fm_lines))
                         return loaded if isinstance(loaded, dict) else {}
                     except Exception:
                         return {}
@@ -182,7 +206,7 @@ def parse_markdown_note(fp: Path, scope_root: Path, rel_prefix: str = "") -> dic
             fm_text = raw[4:end_idx]
             body = raw[end_idx + 4:].lstrip("\r\n")
             try:
-                loaded = yaml.safe_load(fm_text)
+                loaded = _get_yaml().safe_load(fm_text)
                 if isinstance(loaded, dict):
                     meta = loaded
             except Exception:
@@ -313,6 +337,7 @@ class ObsidianRAG:
         db_path: Path = DEFAULT_DB,
         model_name: str | None = None,
         clippings_root: Path | None = None,
+        read_only: bool = False,
     ):
         cfg = load_rag_config()
         self.scope_root = Path(scope_root)
@@ -325,6 +350,7 @@ class ObsidianRAG:
             self.clippings_root = DEFAULT_CLIPPINGS_ROOT
         self.raw_root = Path(str(cfg.get("raw_root") or DEFAULT_RAW_ROOT)).expanduser()
         self.db_path = Path(db_path)
+        self.read_only = bool(read_only)
         self.gemini_api_key = str(cfg.get("gemini_api_key") or "").strip()
         self.gemini_model = str(cfg.get("gemini_model") or DEFAULT_GEMINI_MODEL).strip()
         self.gemini_dim = int(cfg.get("gemini_dim") or DEFAULT_GEMINI_DIM)
@@ -341,9 +367,10 @@ class ObsidianRAG:
             self.chunk_overlap = CHUNK_OVERLAP
             self.model_name = model_name or str(cfg.get("local_model") or DEFAULT_MODEL)
 
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._embedder: Any = None
-        self._init_db()
+        if not self.read_only:
+            self.db_path.parent.mkdir(parents=True, exist_ok=True)
+            self._init_db()
 
     @property
     def embedder(self) -> Any:
@@ -369,6 +396,12 @@ class ObsidianRAG:
         return "e5" in self.model_name.lower()
 
     def _connect(self) -> sqlite3.Connection:
+        if self.read_only:
+            if not self.db_path.exists():
+                raise FileNotFoundError(f"Index database not found: {self.db_path}")
+            conn = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=30)
+            conn.row_factory = sqlite3.Row
+            return conn
         conn = sqlite3.connect(str(self.db_path), timeout=30)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL;")
@@ -441,9 +474,10 @@ class ObsidianRAG:
                 (self.model_name,),
             )
 
-    def _gemini_embed_batch(self, texts: list[str], task_type: str) -> list[np.ndarray]:
+    def _gemini_embed_batch(self, texts: list[str], task_type: str) -> list[Any]:
         """Call Gemini REST batchEmbedContents with exponential backoff for Free Tier friendliness."""
-        out: list[np.ndarray] = []
+        np = _get_numpy()
+        out: list[Any] = []
         url = (
             f"https://generativelanguage.googleapis.com/v1beta/models/"
             f"{self.gemini_model}:batchEmbedContents?key={self.gemini_api_key}"
@@ -504,11 +538,12 @@ class ObsidianRAG:
                 raise last_err
         return out
 
-    def _encode_passages(self, texts: list[str]) -> list[np.ndarray]:
+    def _encode_passages(self, texts: list[str]) -> list[Any]:
         if not texts:
             return []
         if self.backend == "gemini":
             return self._gemini_embed_batch(texts, task_type="RETRIEVAL_DOCUMENT")
+        np = _get_numpy()
         inputs = [f"passage: {t}" for t in texts] if self._is_e5_model() else texts
         vecs = list(self.embedder.embed(inputs))
         out = []
@@ -520,9 +555,10 @@ class ObsidianRAG:
             out.append(arr)
         return out
 
-    def _encode_query(self, query: str) -> np.ndarray:
+    def _encode_query(self, query: str) -> Any:
         if self.backend == "gemini":
             return self._gemini_embed_batch([query], task_type="RETRIEVAL_QUERY")[0]
+        np = _get_numpy()
         inp = f"query: {query}" if self._is_e5_model() else query
         v = next(self.embedder.embed([inp]))
         arr = np.asarray(v, dtype=np.float32)
@@ -790,7 +826,7 @@ class ObsidianRAG:
         rerank: bool = False,
         reading_goal: str | None = None,
     ) -> dict[str, Any]:
-        if auto_sync:
+        if auto_sync and not self.read_only:
             self.sync(force=False)
 
         where_clauses = []
@@ -837,6 +873,7 @@ class ObsidianRAG:
                 return {"query": query, "results": [], "total_candidates": 0}
 
             # 1. Vector similarity ranking
+            np = _get_numpy()
             q_vec = self._encode_query(query)
             mat = np.vstack([np.frombuffer(r["embedding"], dtype=np.float32) for r in rows])
             sims = mat @ q_vec  # cosine similarity since both normalized
@@ -935,8 +972,10 @@ class ObsidianRAG:
         date_from: str | None = None,
         sort_by: str = "published",
         limit: int = 30,
+        auto_sync: bool = True,
     ) -> list[dict[str, Any]]:
-        self.sync(force=False)
+        if auto_sync and not self.read_only:
+            self.sync(force=False)
         where_clauses = []
         params: list[Any] = []
         if source:
@@ -1038,8 +1077,9 @@ class ObsidianRAG:
             "content": content,
         }
 
-    def stats(self) -> dict[str, Any]:
-        self.sync(force=False)
+    def stats(self, auto_sync: bool = True) -> dict[str, Any]:
+        if auto_sync and not self.read_only:
+            self.sync(force=False)
         with self._connect() as conn:
             total_docs = conn.execute("SELECT COUNT(*) FROM docs").fetchone()[0]
             total_chunks = conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]

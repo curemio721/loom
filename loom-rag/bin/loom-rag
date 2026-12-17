@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Resolve symlinked or relative invocation path to the loom-rag directory
+SOURCE="${BASH_SOURCE[0]}"
+while [ -L "$SOURCE" ]; do
+  DIR="$(cd -P "$(dirname "$SOURCE")" >/dev/null 2>&1 && pwd)"
+  SOURCE="$(readlink "$SOURCE")"
+  [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
+done
+BIN_DIR="$(cd -P "$(dirname "$SOURCE")" >/dev/null 2>&1 && pwd)"
+LOOM_RAG_DIR="$(cd -P "$BIN_DIR/.." >/dev/null 2>&1 && pwd)"
+
+if [ -n "${LOOM_RAG_PYTHON:-}" ] && [ -x "${LOOM_RAG_PYTHON}" ]; then
+  PYTHON="$LOOM_RAG_PYTHON"
+elif [ -x "$LOOM_RAG_DIR/.venv/bin/python" ]; then
+  PYTHON="$LOOM_RAG_DIR/.venv/bin/python"
+elif [ -x "/Users/shen/Projects/loom/loom-rag/.venv/bin/python" ]; then
+  PYTHON="/Users/shen/Projects/loom/loom-rag/.venv/bin/python"
+else
+  PYTHON="$(command -v python3)"
+fi
+
+exec "$PYTHON" "$LOOM_RAG_DIR/cli.py" "$@"
