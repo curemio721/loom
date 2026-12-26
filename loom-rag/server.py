@@ -46,7 +46,7 @@ def search_vault(
         query: Natural language question or keywords (Chinese or English).
         top_k: Number of results to return (default 8, max 20).
         source: Filter by source: 'pdf', 'youtube', 'bilibili', 'x', 'x-article', 'xiaohongshu', 'wechat', 'web', 'star'.
-        category: Filter by category (e.g. 'AI与Agent', 'AI科研', 'AI开发与开源', '投资与交易').
+        category: Filter by category (e.g. 'Agent 与开发实战', '模型原理与科研', '开源项目与好物工具', '量化与投资理财').
         subfolder: Filter by top-level subfolder ('Star' or 'raw').
         min_priority: Minimum priority score (1-10), e.g. 8 for high-priority notes.
         status: Filter by reading status ('unread', 'read', 'skipped').

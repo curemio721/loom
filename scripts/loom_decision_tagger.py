@@ -3,7 +3,7 @@
 Loom Decision 1 Classifier, Priority Rater & Funnel Summarizer (`loom_decision_tagger.py`).
 
 Uses `gemini-decision-1` (0 output tokens, calibrated probabilities) for:
-  - `category`: 11-way `choice` classification
+  - `category`: 8-way `choice` classification
   - `priority`: 10-level `score` rating (mapped cleanly to integer 1..10)
 
 Then applies a cost-effective Funnel Summarizer:
@@ -41,18 +41,41 @@ FAST_SUMMARY_MODEL = "gemini-flash-lite-latest"
 DEEP_SUMMARY_MODEL = "gemini-3.5-flash"
 
 CATEGORY_CRITERIA = {
-    "AI与Agent": "AI Agents, multi-agent orchestration, workflows, prompt engineering, Claude/Gemini/Codex/Orca usage.",
-    "AI开发与开源": "Open-source AI repos, libraries, inference frameworks, kernels, coding tools, engineering tutorials.",
-    "AI科研": "Machine learning papers, LLM architectures, scaling laws, training/RL theory, benchmarks, academic courses.",
-    "AI行业动态": "AI company announcements, model releases, leadership interviews, industry trends and strategy.",
-    "投资与交易": "Investing, stock/crypto trading, macroeconomics, quantitative strategies, financial analysis.",
-    "商业与赚钱": "Startups, monetization, indie hacking, arbitrage, marketing, business models and growth.",
-    "思考与成长": "Personal growth, cognitive frameworks, learning methods, productivity, philosophy and life reflections.",
-    "产品与设计": "Product design, UI/UX, interaction craft, consumer apps and design systems.",
-    "科普与视觉": "Science communication, 3D/Blender/visual art, creative generation, demos and aesthetics.",
-    "工具与资源": "Software tools, scripts, hardware setups, curated resource lists and utilities.",
-    "趣闻与杂谈": "Memes, humor, casual commentary, anecdotes and light entertainment.",
+    "Agent 与开发实战": (
+        "Methods and workflows for building with AI and software: Orca/Claude Code/Codex/Agy multi-agent collaboration, "
+        "vibe coding, prompt and skill engineering, local LLM deployment/tuning, software engineering practices."
+    ),
+    "开源项目与好物工具": (
+        "Ready-to-use tools and resources: new GitHub open-source repos, useful apps/plugins/websites/APIs, "
+        "hardware gadgets (ESP32, e-ink, Linux tablets), VPS/network/Colab compute tips, booklists and resource collections."
+    ),
+    "模型原理与科研": (
+        "Model internals and research: architectures and inference (Transformer, KV-Cache, JEPA, scaling laws, post-training, RL), "
+        "paper deep dives, training algorithms, math/CS/science foundations and breakthroughs, academic courses."
+    ),
+    "商业与行业风向": (
+        "Industry and business: new model/product launches, benchmarks and comparisons, big-tech moves and interviews, "
+        "indie hacking monetization, one-person companies, SaaS pricing, marketing growth and startup/funding cases."
+    ),
+    "量化与投资理财": (
+        "Quant and personal finance: trading strategies, market making, backtesting and financial data sources, "
+        "equities/crypto/market analysis, macro views, banking/cards/account finance."
+    ),
+    "认知与个人成长": (
+        "Cognition and personal growth: learning and memory mechanisms, English/language acquisition, focus and brain science, "
+        "mental models, habit building, personal workflows, career/interpersonal wisdom and reflections."
+    ),
+    "视觉与审美设计": (
+        "Visual craft and aesthetics: illustration, sketching, drawing practice, lighting and color inspiration, "
+        "3D modeling/rendering, photography composition, typography, high-craft UI motion and product visual design."
+    ),
+    "科普与生活趣闻": (
+        "Popular science and everyday curiosities: physics/biology/history/society trivia, cool demos "
+        "(FSD saves, robotics, fun AI demos), wholesome comics, pets, travel/food and light banter/memes."
+    ),
 }
+
+DEFAULT_CATEGORY = "科普与生活趣闻"
 
 PRIORITY_CRITERIA = [
     "1: Pure spam, empty link, or irrelevant noise",
@@ -123,9 +146,9 @@ def classify_and_score_decision1(text_ctx: str, api_key: str) -> tuple[str, floa
         timeout=30,
     )
     answers = res.get("answers", {})
-    cat = str(answers.get("category", {}).get("choice") or "AI行业动态")
+    cat = str(answers.get("category", {}).get("choice") or DEFAULT_CATEGORY)
     if cat not in CATEGORY_CRITERIA:
-        cat = "AI行业动态"
+        cat = DEFAULT_CATEGORY
     # Decision 1 score is 0-indexed (0..9) for 10 levels -> shift to 1.00..10.00 (2 decimals)
     raw_s = max(1.0, min(10.0, float(answers.get("priority", {}).get("score", 4.0)) + 1.0))
     prio = round(raw_s, 2)

@@ -228,7 +228,7 @@ def _cmd_sync(args: argparse.Namespace, as_json: bool) -> int:
 
 def _add_filter_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--source", help="Filter by source (e.g. pdf, youtube, x, x-article, web, star)")
-    parser.add_argument("--category", help="Filter by category (e.g. AI与Agent, AI科研)")
+    parser.add_argument("--category", help="Filter by category (e.g. 'Agent 与开发实战', '模型原理与科研')")
     parser.add_argument("--subfolder", help="Filter by top-level subfolder (Star or raw)")
     parser.add_argument("--min-priority", type=int, help="Minimum priority score (1-10)")
     parser.add_argument("--status", help="Filter by reading status (unread, read, skipped)")

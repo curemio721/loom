@@ -98,6 +98,20 @@ class TestDecisionTaggerXDisabled(unittest.TestCase):
             self.assertIn("TAGGER_JSON:", out)
             self.assertIn('"disabled": true', out)
 
+    def test_category_criteria_uses_8_flat_categories(self) -> None:
+        expected = {
+            "Agent 与开发实战",
+            "开源项目与好物工具",
+            "模型原理与科研",
+            "商业与行业风向",
+            "量化与投资理财",
+            "认知与个人成长",
+            "视觉与审美设计",
+            "科普与生活趣闻",
+        }
+        self.assertEqual(set(tagger.CATEGORY_CRITERIA.keys()), expected)
+        self.assertIn(tagger.DEFAULT_CATEGORY, expected)
+
 
 class TestXLikesFetchTranslationQueue(unittest.TestCase):
     def test_build_pending_translation_items_only_includes_non_chinese_text(self) -> None:
