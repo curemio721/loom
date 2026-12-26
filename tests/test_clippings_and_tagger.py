@@ -203,8 +203,8 @@ class TestXLikesApplySchema(unittest.TestCase):
             self.assertIn("你好，世界", tweet_md)
             self.assertIn("[查看原帖](https://x.com/tester/status/999001)", tweet_md)
             self.assertIn("<video src=", tweet_md)
-            self.assertNotIn("> [!note]- 查看原文", tweet_md)
-            self.assertNotIn("Hello world", tweet_md)
+            self.assertIn("> [!note]- 查看原文（英文）\n> Hello world", tweet_md)
+            self.assertTrue(tweet_md.rstrip("\n").endswith("> [!note]- 查看原文（英文）\n> Hello world"))
 
             art_path = notes_dir / "2026-12-12 - A & B Test X Article.md"
             self.assertTrue(art_path.exists())
